@@ -70,6 +70,28 @@ fn get_u16(data: &[u8], byte_position: usize) -> u16 {
 }
 
 impl<'a> SparseBlock<'a> {
+    /// Calls `f(value - start)` for each value in `start..start + len`, in increasing order.
+    #[inline]
+    pub(crate) fn for_each_in_range(&self, start: u16, len: u32, mut f: impl FnMut(u32)) {
+        let (mut low, mut high) = (0u16, self.num_vals());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.value_at_idx(self.0, mid) < start {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let end = u32::from(start) + len;
+        for idx in low..self.num_vals() {
+            let value = u32::from(self.value_at_idx(self.0, idx));
+            if value >= end {
+                break;
+            }
+            f(value - u32::from(start));
+        }
+    }
+
     #[inline(always)]
     fn value_at_idx(&self, data: &[u8], idx: u16) -> u16 {
         let start_offset: usize = idx as usize * 2;

@@ -176,6 +176,20 @@ impl<'a> Set<u16> for DenseBlock<'a> {
 }
 
 impl<'a> DenseBlock<'a> {
+    /// Returns the 64 membership bits that start at `start`. Bit `k` is set when
+    /// `start + k` is in the block. Bits past the end of the block are zero.
+    #[inline]
+    pub(crate) fn bits_from(&self, start: u16) -> u64 {
+        let mini_block_id = start / ELEMENTS_PER_MINI_BLOCK;
+        let shift = start % ELEMENTS_PER_MINI_BLOCK;
+        let low = self.mini_block(mini_block_id).bitvec >> shift;
+        let num_mini_blocks = (ELEMENTS_PER_BLOCK / ELEMENTS_PER_MINI_BLOCK as u32) as u16;
+        if shift == 0 || mini_block_id + 1 >= num_mini_blocks {
+            return low;
+        }
+        low | (self.mini_block(mini_block_id + 1).bitvec << (ELEMENTS_PER_MINI_BLOCK - shift))
+    }
+
     #[inline]
     fn mini_block(&self, mini_block_id: u16) -> DenseMiniBlock {
         let data_start_pos = mini_block_id as usize * MINI_BLOCK_NUM_BYTES;
