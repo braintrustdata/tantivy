@@ -177,15 +177,15 @@ impl ColumnCodec<u64> for BlockwiseLinearCodec {
         let stats = ColumnStats::deserialize(&mut bytes)?;
         let footer_len: u32 = (&bytes[bytes.len() - 4..]).deserialize()?;
         let footer_offset = bytes.len() - 4 - footer_len as usize;
-        let (data, footer) = bytes.split(footer_offset);
-        BlockwiseLinearReader::new(stats, footer.as_slice(), data)
+        let (data, mut footer) = bytes.split(footer_offset);
+        BlockwiseLinearReader::new(stats, &mut footer, data)
     }
 }
 
 impl<D> BlockwiseLinearReader<D> {
-    pub(crate) fn new(stats: ColumnStats, mut footer: &[u8], data: D) -> io::Result<Self> {
+    pub(crate) fn new(stats: ColumnStats, footer: &mut impl io::Read, data: D) -> io::Result<Self> {
         let num_blocks = compute_num_blocks(stats.num_rows);
-        let mut blocks: Vec<Block> = iter::repeat_with(|| Block::deserialize(&mut footer))
+        let mut blocks: Vec<Block> = iter::repeat_with(|| Block::deserialize(footer))
             .take(num_blocks as usize)
             .collect::<io::Result<_>>()?;
         let mut start_offset = 0;
