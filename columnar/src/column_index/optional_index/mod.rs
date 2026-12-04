@@ -351,6 +351,44 @@ impl OptionalIndex {
         }
     }
 
+    /// Calls `f` with each present document's offset and returns `rank(start)`.
+    /// `len` must be at most 64.
+    #[inline]
+    pub(crate) fn present_in_range(&self, start: DocId, len: u32, mut f: impl FnMut(u32)) -> RowId {
+        debug_assert!(len <= 64);
+        let start_row = self.rank(start);
+        let end = start.saturating_add(len).min(self.num_docs());
+        let mut doc = start;
+        while doc < end {
+            let RowAddr {
+                block_id,
+                in_block_row_id,
+            } = row_addr_from_row_id(doc);
+            let block_end = (u32::from(block_id) + 1) * ELEMENTS_PER_BLOCK;
+            let sub_len = end.min(block_end) - doc;
+            let offset = doc - start;
+            match self.block(block_id as usize) {
+                Block::Dense(block) => {
+                    let mut bits = block.bits_from(in_block_row_id);
+                    if sub_len < 64 {
+                        bits &= (1u64 << sub_len) - 1;
+                    }
+                    while bits != 0 {
+                        f(offset + bits.trailing_zeros());
+                        bits &= bits - 1;
+                    }
+                }
+                Block::Sparse(block) => {
+                    block.for_each_in_range(in_block_row_id, sub_len, |in_range| {
+                        f(offset + in_range)
+                    })
+                }
+            }
+            doc += sub_len;
+        }
+        start_row
+    }
+
     pub fn for_test(num_rows: RowId, row_ids: &[RowId]) -> OptionalIndex {
         assert!(row_ids
             .last()

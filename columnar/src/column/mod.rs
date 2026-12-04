@@ -104,13 +104,27 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
                 let mut positions = [0; BATCH_LEN];
                 let mut vals = [None; BATCH_LEN];
                 for (docids, output) in docids.chunks(BATCH_LEN).zip(output.chunks_mut(BATCH_LEN)) {
+                    output.fill(None);
                     let mut len = 0;
-                    for (position, docid) in docids.iter().enumerate() {
-                        output[position] = None;
-                        if let Some(row_id) = optional_index.rank_if_exists(*docid) {
-                            row_ids[len] = row_id;
-                            positions[len] = position;
-                            len += 1;
+                    if is_consecutive(docids) {
+                        let start_row = optional_index.present_in_range(
+                            docids[0],
+                            docids.len() as u32,
+                            |offset| {
+                                positions[len] = offset as usize;
+                                len += 1;
+                            },
+                        );
+                        for (offset, row_id) in row_ids[..len].iter_mut().enumerate() {
+                            *row_id = start_row + offset as RowId;
+                        }
+                    } else {
+                        for (position, docid) in docids.iter().enumerate() {
+                            if let Some(row_id) = optional_index.rank_if_exists(*docid) {
+                                row_ids[len] = row_id;
+                                positions[len] = position;
+                                len += 1;
+                            }
                         }
                     }
                     self.values.get_vals_opt(&row_ids[..len], &mut vals[..len]);
@@ -234,4 +248,13 @@ impl<T: PartialOrd + Debug + Send + Sync + Copy + 'static> ColumnValues<T>
             ColumnIndex::Multivalued(multivalue_idx) => multivalue_idx.num_docs(),
         }
     }
+}
+
+#[inline]
+fn is_consecutive(docids: &[DocId]) -> bool {
+    let (Some(&first), Some(&last)) = (docids.first(), docids.last()) else {
+        return false;
+    };
+    last.checked_sub(first) == Some(docids.len() as DocId - 1)
+        && docids.windows(2).all(|pair| pair[1] == pair[0] + 1)
 }

@@ -74,7 +74,7 @@ fn run_bench_on_column_full_scan(b: &mut Bencher, column: Column) {
         let mut sum = 0u64;
         for i in 0..num_iter as u32 {
             let val = column.first(i);
-            sum += val.unwrap_or(0);
+            sum = sum.wrapping_add(val.unwrap_or(0));
         }
         sum
     });
@@ -152,4 +152,65 @@ fn bench_get_block_first_on_multi_column_single_calls(b: &mut Bencher) {
 fn bench_get_block_first_on_full_column_single_calls(b: &mut Bencher) {
     let column = get_test_columns().full;
     run_bench_on_column_block_single_calls(b, column);
+}
+
+fn optional_column(null_percent: u64) -> Column {
+    let mut rng = StdRng::from_seed([2u8; 32]);
+    let mut writer = ColumnarWriter::default();
+    for (doc, val) in generate_permutation().into_iter().enumerate() {
+        if rng.gen_range(0..100) >= null_percent {
+            writer.record_numerical(doc as u32, "optional_values", NumericalValue::U64(val));
+        }
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    writer
+        .serialize(NUM_VALUES as u32, None, &mut buffer)
+        .unwrap();
+    let columnar = ColumnarReader::open(buffer).unwrap();
+    let cols = columnar.read_columns("optional_values").unwrap();
+    let column = cols[0].open_u64_lenient().unwrap().unwrap();
+    assert_eq!(column.index.get_cardinality(), Cardinality::Optional);
+    column
+}
+
+fn run_bench_first_vals_in_blocks(b: &mut Bencher, column: Column, docids: Vec<u32>) {
+    let mut block: Vec<Option<u64>> = vec![None; 64];
+    b.iter(|| {
+        let mut sum = 0u64;
+        for chunk in docids.chunks(64) {
+            column.first_vals(chunk, &mut block[..chunk.len()]);
+            sum = block[..chunk.len()]
+                .iter()
+                .flatten()
+                .copied()
+                .fold(sum, u64::wrapping_add);
+        }
+        sum
+    });
+}
+
+fn all_docs() -> Vec<u32> {
+    (0..NUM_VALUES as u32).collect()
+}
+
+fn one_doc_in_ten() -> Vec<u32> {
+    let mut rng = StdRng::from_seed([3u8; 32]);
+    (0..NUM_VALUES as u32)
+        .filter(|_| rng.gen_range(0..10) == 0)
+        .collect()
+}
+
+#[bench]
+fn bench_first_vals_optional_all_docs_10_percent_null(b: &mut Bencher) {
+    run_bench_first_vals_in_blocks(b, optional_column(10), all_docs());
+}
+
+#[bench]
+fn bench_first_vals_optional_all_docs_90_percent_null(b: &mut Bencher) {
+    run_bench_first_vals_in_blocks(b, optional_column(90), all_docs());
+}
+
+#[bench]
+fn bench_first_vals_optional_one_doc_in_ten_10_percent_null(b: &mut Bencher) {
+    run_bench_first_vals_in_blocks(b, optional_column(10), one_doc_in_ten());
 }
