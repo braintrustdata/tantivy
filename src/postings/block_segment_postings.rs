@@ -27,6 +27,7 @@ pub struct BlockSegmentPostings {
     block_loaded: bool,
     freq_decoder: BlockDecoder,
     freq_reading_option: FreqReadingOption,
+    freqs_dirty: bool,
     block_max_score_cache: Option<Score>,
     doc_freq: u32,
     data: OwnedBytes,
@@ -59,6 +60,7 @@ fn decode_vint_block(
     data: &[u8],
     doc_offset: DocId,
     num_vint_docs: usize,
+    freqs_dirty: &mut bool,
 ) {
     let num_consumed_bytes =
         doc_decoder.uncompress_vint_sorted(data, doc_offset, num_vint_docs, TERMINATED);
@@ -71,6 +73,10 @@ fn decode_vint_block(
                 num_vint_docs,
                 TERMINATED,
             );
+            *freqs_dirty = true;
+        } else if *freqs_dirty {
+            freq_decoder.fill(1);
+            *freqs_dirty = false;
         }
     }
 }
@@ -130,6 +136,7 @@ impl BlockSegmentPostings {
             block_loaded: false,
             freq_decoder: BlockDecoder::with_val(1),
             freq_reading_option,
+            freqs_dirty: false,
             block_max_score_cache: None,
             doc_freq,
             data: postings_data,
@@ -137,6 +144,44 @@ impl BlockSegmentPostings {
         };
         block_segment_postings.load_block();
         Ok(block_segment_postings)
+    }
+
+    pub(crate) fn reset_from_file(
+        &mut self,
+        file: &FileSlice,
+        range: std::ops::Range<usize>,
+        doc_freq: u32,
+        mut record_option: IndexRecordOption,
+        requested_option: IndexRecordOption,
+    ) -> io::Result<()> {
+        file.read_bytes_slice_into(range, &mut self.data)?;
+        let skip_len = if doc_freq >= COMPRESSION_BLOCK_SIZE as u32 {
+            VInt::deserialize_u64(&mut self.data)? as usize
+        } else {
+            0
+        };
+        if doc_freq >= COMPRESSION_BLOCK_SIZE as u32
+            && skip_len < 8 * (doc_freq as usize / COMPRESSION_BLOCK_SIZE)
+        {
+            record_option = IndexRecordOption::Basic;
+        }
+        self.skip_reader
+            .reset_slice(&self.data, 0..skip_len, doc_freq, record_option);
+        self.data.advance(skip_len);
+        self.freq_reading_option = match (record_option, requested_option) {
+            (IndexRecordOption::Basic, _) => FreqReadingOption::NoFreq,
+            (_, IndexRecordOption::Basic) => FreqReadingOption::SkipFreq,
+            (_, _) => FreqReadingOption::ReadFreq,
+        };
+        if self.freq_reading_option != FreqReadingOption::ReadFreq && self.freqs_dirty {
+            self.freq_decoder.fill(1);
+            self.freqs_dirty = false;
+        }
+        self.doc_freq = doc_freq;
+        self.block_max_score_cache = None;
+        self.block_loaded = false;
+        self.load_block();
+        Ok(())
     }
 
     /// Returns the block_max_score for the current block.
@@ -313,6 +358,9 @@ impl BlockSegmentPostings {
                 tf_num_bits,
                 ..
             } => {
+                if self.freq_reading_option == FreqReadingOption::ReadFreq {
+                    self.freqs_dirty = true;
+                }
                 decode_bitpacked_block(
                     &mut self.doc_decoder,
                     if let FreqReadingOption::ReadFreq = self.freq_reading_option {
@@ -345,6 +393,7 @@ impl BlockSegmentPostings {
                     data,
                     self.skip_reader.last_doc_in_previous_block,
                     num_docs as usize,
+                    &mut self.freqs_dirty,
                 );
             }
         }
@@ -366,6 +415,7 @@ impl BlockSegmentPostings {
             block_loaded: true,
             freq_decoder: BlockDecoder::with_val(1),
             freq_reading_option: FreqReadingOption::NoFreq,
+            freqs_dirty: false,
             block_max_score_cache: None,
             doc_freq: 0,
             data: OwnedBytes::empty(),
