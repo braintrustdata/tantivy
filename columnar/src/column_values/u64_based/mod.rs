@@ -218,6 +218,11 @@ macro_rules! paged_or_contiguous {
 pub fn load_u64_based_column_values_from_chunks<T: MonotonicallyMappableToU64>(
     bytes: ChunkedBytes,
 ) -> io::Result<Arc<dyn ColumnValues<T>>> {
+    if bytes.contiguous_slice(0..bytes.len()).is_some() {
+        let bytes = crate::column_values::compact_column_bytes(bytes);
+        return load_u64_based_column_values(bytes.into_contiguous());
+    }
+
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
     let codec_type = bytes
         .contiguous_slice(0..1.min(bytes.len()))
@@ -258,7 +263,7 @@ pub fn load_u64_based_column_values_from_chunks<T: MonotonicallyMappableToU64>(
                 .into_contiguous();
             let data = bytes.slice(start..footer_start);
             Ok(paged_or_contiguous!(data, |data| {
-                blockwise_linear::BlockwiseLinearReader::new(stats, footer.as_slice(), data)?
+                blockwise_linear::BlockwiseLinearReader::new(stats, &mut footer.as_slice(), data)?
             }))
         }
     }
