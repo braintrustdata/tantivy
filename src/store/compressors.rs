@@ -43,8 +43,11 @@ impl Serialize for Compressor {
                 serializer.serialize_str(&zstd.ser_to_string())
             }
             #[cfg(feature = "zstd-compression")]
-            Compressor::TraceDedup(trace_dedup) => serializer
-                .serialize_str(&trace_dedup.ser_to_string().map_err(serde::ser::Error::custom)?),
+            Compressor::TraceDedup(trace_dedup) => serializer.serialize_str(
+                &trace_dedup
+                    .ser_to_string()
+                    .map_err(serde::ser::Error::custom)?,
+            ),
         }
     }
 }

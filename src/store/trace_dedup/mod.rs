@@ -5,20 +5,20 @@
 //! together, so content a span shares with an earlier span of its trace is only found when both
 //! land in the same block. This layout stores each distinct run of bytes once per segment:
 //!
-//! - Documents are laid out sorted by the configured `cluster_by` fields (trace id, then
-//!   creation time), so documents that share content sit next to each other. Doc ids are
-//!   unchanged; a position map translates.
-//! - Large documents go to an *extent log*. A document is a list of `(log offset, length)`
-//!   extents. Bytes that already appeared in an earlier document are referenced, the rest is
-//!   appended. Extents always point at log bytes, never at another document, so a read is one
-//!   hop. The log is cut into pages that are compressed independently.
-//! - A document may only reference a page it uses at least [`MIN_PAGE_USE`] bytes of. Content
-//!   that would pull in a barely used page is stored again next to the document, which bounds
-//!   how many pages a read touches. The most often re-stored content becomes the dictionary the
-//!   log pages are compressed with.
-//! - Small documents with no long values go to *columnar pages*: the structure of a document
-//!   (field ids, types, object keys) is stored once per page, and values are stored in columns
-//!   keyed by field path.
+//! - Documents are laid out sorted by the configured `cluster_by` fields (trace id, then creation
+//!   time), so documents that share content sit next to each other. Doc ids are unchanged; a
+//!   position map translates.
+//! - Large documents go to an *extent log*. A document is a list of `(log offset, length)` extents.
+//!   Bytes that already appeared in an earlier document are referenced, the rest is appended.
+//!   Extents always point at log bytes, never at another document, so a read is one hop. The log is
+//!   cut into pages that are compressed independently.
+//! - A document may only reference a page it uses at least [`MIN_PAGE_USE`] bytes of. Content that
+//!   would pull in a barely used page is stored again next to the document, which bounds how many
+//!   pages a read touches. The most often re-stored content becomes the dictionary the log pages
+//!   are compressed with.
+//! - Small documents with no long values go to *columnar pages*: the structure of a document (field
+//!   ids, types, object keys) is stored once per page, and values are stored in columns keyed by
+//!   field path.
 //!
 //! File layout, in order: columnar pages, log pages, directory blocks (the extents of
 //! [`DIRECTORY_BLOCK_DOCS`] documents each), a metadata block, and the regular doc store

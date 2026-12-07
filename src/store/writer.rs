@@ -119,8 +119,8 @@ impl StoreWriter {
                     None => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "a trace_dedup doc store with cluster_by fields needs the schema, \
-                             use StoreWriter::new_with_schema",
+                            "a trace_dedup doc store with cluster_by fields needs the schema, use \
+                             StoreWriter::new_with_schema",
                         ))
                     }
                 };

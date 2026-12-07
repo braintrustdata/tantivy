@@ -17,9 +17,8 @@ use super::{
 };
 use crate::directory::WritePtr;
 use crate::fastfield::AliveBitSet;
-use crate::store::compression_zstd_block;
 use crate::store::footer::DocStoreFooter;
-use crate::store::{Decompressor, ZstdEncoderParameters};
+use crate::store::{compression_zstd_block, Decompressor, ZstdEncoderParameters};
 use crate::DocId;
 
 /// Bytes of buffered documents, and separately of log and of columnar pages, held in memory
@@ -241,8 +240,8 @@ impl TraceDedupWriter {
         self.check_fits(doc)?;
         if self.layout.num_docs > 0 {
             return Err(invalid_input(
-                "a trace_dedup doc store that was given documents in layout order cannot \
-                 buffer further ones",
+                "a trace_dedup doc store that was given documents in layout order cannot buffer \
+                 further ones",
             ));
         }
         self.docs.write(doc)?;
