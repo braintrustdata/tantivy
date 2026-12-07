@@ -25,9 +25,59 @@ enum Kind {
     Directory,
 }
 
-enum Location {
-    Columnar { page: usize, row: usize },
-    Extents { block: usize, index: usize },
+/// Where a document of a `trace_dedup` doc store is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TraceDedupLocation {
+    /// A small document, stored in a columnar page.
+    Columnar {
+        /// The columnar page.
+        page: usize,
+        /// Which of the page's documents this is.
+        row: usize,
+    },
+    /// A document stored as extents of the log.
+    Extents {
+        /// The directory block that holds the document's extents.
+        block: usize,
+        /// Which of the block's documents this is.
+        index: usize,
+    },
+}
+
+use TraceDedupLocation as Location;
+
+/// A part of a `trace_dedup` doc store that is read and decompressed on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TraceDedupPart {
+    /// A page of small documents, stored column by column.
+    ColumnarPage(usize),
+    /// A page of the extent log.
+    LogPage(usize),
+    /// The extents of a run of documents.
+    DirectoryBlock(usize),
+}
+
+impl TraceDedupPart {
+    fn kind(self) -> (Kind, usize) {
+        match self {
+            TraceDedupPart::ColumnarPage(index) => (Kind::Columnar, index),
+            TraceDedupPart::LogPage(index) => (Kind::Log, index),
+            TraceDedupPart::DirectoryBlock(index) => (Kind::Directory, index),
+        }
+    }
+}
+
+/// The extents of one document, read from its directory block.
+pub struct TraceDedupExtents {
+    extents: Vec<(u64, usize)>,
+    pages: Vec<usize>,
+}
+
+impl TraceDedupExtents {
+    /// The log pages the document is put together from, ascending.
+    pub fn log_pages(&self) -> &[usize] {
+        &self.pages
+    }
 }
 
 /// What is known about a store once its metadata block has been read. Shared by every reader of
@@ -90,8 +140,12 @@ fn read_dictionary(metadata: &[u8], pos: &mut usize) -> DecompressionContext {
 
 impl Shared {
     fn open(metadata: &FileSlice) -> io::Result<Shared> {
+        Shared::parse(&metadata.read_bytes()?)
+    }
+
+    fn parse(metadata: &[u8]) -> io::Result<Shared> {
         let plain_context = DecompressionContext::new(None);
-        let metadata = decompress(&metadata.read_bytes()?, &plain_context)?;
+        let metadata = decompress(metadata, &plain_context)?;
         let metadata = metadata.as_slice();
         if metadata.first() != Some(&FORMAT_VERSION) {
             return Err(io::Error::new(
@@ -338,6 +392,86 @@ impl PageCache for ScanCache {
             };
             *bytes -= evicted.len();
         }
+    }
+}
+
+/// Locates and decodes the documents of a `trace_dedup` doc store for a caller that reads the
+/// file itself, for example to batch reads or to decompress off the thread that waits for them.
+///
+/// To read a document, [`locate`](Self::locate) it. A columnar document is decoded from its page
+/// with [`append_columnar_documents`](Self::append_columnar_documents). Any other document is
+/// described by its directory block: [`extents`](Self::extents) lists the log pages it needs and
+/// [`assemble`](Self::assemble) puts it together from them. Every part is read at its
+/// [`byte_range`](Self::byte_range) and passed through [`decompress`](Self::decompress) first.
+#[derive(Clone)]
+pub struct TraceDedupLayout {
+    shared: Arc<Shared>,
+}
+
+impl TraceDedupLayout {
+    /// `metadata` is the store file from the offset its footer records up to the footer.
+    pub fn open(metadata: &[u8]) -> io::Result<TraceDedupLayout> {
+        Ok(TraceDedupLayout {
+            shared: Arc::new(Shared::parse(metadata)?),
+        })
+    }
+
+    /// Number of documents in the store, deleted ones included.
+    pub fn num_docs(&self) -> u32 {
+        self.shared.num_docs
+    }
+
+    /// Where `doc` is, or an error if the store has no such document.
+    pub fn locate(&self, doc: DocId) -> crate::Result<TraceDedupLocation> {
+        self.shared.locate(doc)
+    }
+
+    /// Where `part` is in the store file.
+    pub fn byte_range(&self, part: TraceDedupPart) -> Range<usize> {
+        let (kind, index) = part.kind();
+        self.shared.range(kind, index)
+    }
+
+    /// `compressed` is the bytes of the store file at [`byte_range`](Self::byte_range).
+    pub fn decompress(&self, part: TraceDedupPart, compressed: &[u8]) -> io::Result<OwnedBytes> {
+        decompress(compressed, self.shared.context(part.kind().0))
+    }
+
+    /// Reads the extents of the `index`-th document of a decompressed directory block.
+    pub fn extents(&self, directory_block: &[u8], index: usize) -> TraceDedupExtents {
+        let mut extents = Vec::new();
+        let pages = self.shared.plan(directory_block, index, &mut extents);
+        TraceDedupExtents { extents, pages }
+    }
+
+    /// Puts a document together. `log_pages` are the decompressed pages
+    /// [`TraceDedupExtents::log_pages`] lists, in that order.
+    pub fn assemble(
+        &self,
+        extents: &TraceDedupExtents,
+        log_pages: &[OwnedBytes],
+    ) -> crate::Result<OwnedBytes> {
+        self.shared
+            .assemble(&extents.extents, &extents.pages, log_pages)
+    }
+
+    /// Appends the documents at `rows` of a decompressed columnar page to `output`, and returns
+    /// where each of them ends in `output`. `rows` must be ascending.
+    pub fn append_columnar_documents(
+        &self,
+        page: &[u8],
+        rows: &[usize],
+        output: &mut Vec<u8>,
+    ) -> Vec<usize> {
+        let mut cursor = PageCursor::default();
+        cursor.load(page);
+        rows.iter()
+            .map(|&row| {
+                cursor.skip_to(page, row);
+                cursor.emit_next(page, output);
+                output.len()
+            })
+            .collect()
     }
 }
 

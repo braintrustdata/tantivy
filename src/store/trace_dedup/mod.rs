@@ -38,6 +38,7 @@ mod spill;
 mod writer;
 
 pub(crate) use self::reader::{Shared, TraceDedupReader};
+pub use self::reader::{TraceDedupExtents, TraceDedupLayout, TraceDedupLocation, TraceDedupPart};
 pub(crate) use self::writer::TraceDedupWriter;
 
 /// Uncompressed size of a log page, and the target size of a columnar page.

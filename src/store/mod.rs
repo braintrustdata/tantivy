@@ -51,6 +51,10 @@ pub use self::writer::StoreWriter;
 mod store_compressor;
 #[cfg(feature = "zstd-compression")]
 mod trace_dedup;
+#[cfg(feature = "zstd-compression")]
+pub use self::trace_dedup::{
+    TraceDedupExtents, TraceDedupLayout, TraceDedupLocation, TraceDedupPart,
+};
 
 /// Doc store version in footer to handle format changes.
 pub(crate) const DOC_STORE_VERSION: u32 = 1;

@@ -5,13 +5,15 @@ use common::HasLen;
 use super::columnar::{PageBuilder, PageCursor};
 use super::doc_layout::{append_sort_key, split_doc};
 use super::{read_vint, TraceDedupWriter};
-use crate::directory::{Directory, RamDirectory};
+use crate::directory::{Directory, FileSlice, RamDirectory};
 use crate::fastfield::AliveBitSet;
 use crate::indexer::NoMergePolicy;
 use crate::schema::document::{BinaryDocumentSerializer, Value};
 use crate::schema::{Schema, TantivyDocument, FAST, STORED, STRING};
+use crate::store::footer::DocStoreFooter;
 use crate::store::{
-    Compressor, Decompressor, StoreReader, StoreWriter, TraceDedupCompressor, ZstdCompressor,
+    Compressor, Decompressor, StoreReader, StoreWriter, TraceDedupCompressor, TraceDedupLayout,
+    TraceDedupLocation, TraceDedupPart, ZstdCompressor,
 };
 use crate::{Document, Index, IndexSettings, IndexWriter, Term};
 
@@ -110,6 +112,12 @@ fn small_spans(schema: &Schema, count: usize) -> Vec<Vec<u8>> {
 }
 
 fn write(docs: &[Vec<u8>], cluster_fields: Vec<u32>, spill_limit: usize) -> (StoreReader, usize) {
+    let file = write_file(docs, cluster_fields, spill_limit);
+    let len = file.len();
+    (StoreReader::open(file, 10, None).unwrap(), len)
+}
+
+fn write_file(docs: &[Vec<u8>], cluster_fields: Vec<u32>, spill_limit: usize) -> FileSlice {
     let directory = RamDirectory::create();
     let path = Path::new("store");
     let mut writer = TraceDedupWriter::with_spill_limit(
@@ -123,9 +131,7 @@ fn write(docs: &[Vec<u8>], cluster_fields: Vec<u32>, spill_limit: usize) -> (Sto
         writer.add(doc).unwrap();
     }
     writer.close().unwrap();
-    let file = directory.open_read(path).unwrap();
-    let len = file.len();
-    (StoreReader::open(file, 10, None).unwrap(), len)
+    directory.open_read(path).unwrap()
 }
 
 fn zstd_store_len(docs: &[Vec<u8>]) -> usize {
@@ -230,6 +236,49 @@ fn mixed_and_unparseable_documents() {
         let (reader, _) = write(&docs, fields, usize::MAX);
         assert_reads_back(&docs, &reader);
     }
+}
+
+#[test]
+fn layout_reads_documents_for_a_caller_that_does_its_own_io() {
+    let schema = schema();
+    let mut docs = small_spans(&schema, 500);
+    docs.extend(growing_traces(&schema, 3, 12));
+    let file = write_file(&docs, cluster_fields(&schema), usize::MAX);
+    let (footer, body) = DocStoreFooter::extract_footer(file).unwrap();
+    let (data, metadata) = body.split(footer.offset as usize);
+    let layout = TraceDedupLayout::open(&metadata.read_bytes().unwrap()).unwrap();
+    assert_eq!(layout.num_docs() as usize, docs.len());
+    let part = |part| {
+        let compressed = data.slice(layout.byte_range(part)).read_bytes().unwrap();
+        layout.decompress(part, &compressed).unwrap()
+    };
+    let mut kinds = [0; 2];
+    for (id, doc) in docs.iter().enumerate() {
+        let read = match layout.locate(id as u32).unwrap() {
+            TraceDedupLocation::Columnar { page, row } => {
+                kinds[0] += 1;
+                let page = part(TraceDedupPart::ColumnarPage(page));
+                let rows = if row == 0 { vec![0] } else { vec![0, row] };
+                let mut output = Vec::new();
+                let ends = layout.append_columnar_documents(&page, &rows, &mut output);
+                output[if row == 0 { 0 } else { ends[0] }..].to_vec()
+            }
+            TraceDedupLocation::Extents { block, index } => {
+                kinds[1] += 1;
+                let directory = part(TraceDedupPart::DirectoryBlock(block));
+                let extents = layout.extents(&directory, index);
+                let pages: Vec<_> = extents
+                    .log_pages()
+                    .iter()
+                    .map(|&page| part(TraceDedupPart::LogPage(page)))
+                    .collect();
+                layout.assemble(&extents, &pages).unwrap().to_vec()
+            }
+        };
+        assert_eq!(&read, doc, "doc {id}");
+    }
+    assert!(kinds[0] > 0 && kinds[1] > 0, "{kinds:?}");
+    assert!(layout.locate(docs.len() as u32).is_err());
 }
 
 #[test]
