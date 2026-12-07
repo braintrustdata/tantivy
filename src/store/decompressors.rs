@@ -16,6 +16,9 @@ pub enum Decompressor {
     /// Use the zstd decompressor
     #[cfg(feature = "zstd-compression")]
     Zstd,
+    /// The store is not made of blocks: see [`Compressor::TraceDedup`].
+    #[cfg(feature = "zstd-compression")]
+    TraceDedup,
 }
 
 impl From<Compressor> for Decompressor {
@@ -26,6 +29,8 @@ impl From<Compressor> for Decompressor {
             Compressor::Lz4 => Decompressor::Lz4,
             #[cfg(feature = "zstd-compression")]
             Compressor::Zstd(_) => Decompressor::Zstd,
+            #[cfg(feature = "zstd-compression")]
+            Compressor::TraceDedup(_) => Decompressor::TraceDedup,
         }
     }
 }
@@ -38,6 +43,8 @@ impl Decompressor {
             1 => Decompressor::Lz4,
             #[cfg(feature = "zstd-compression")]
             4 => Decompressor::Zstd,
+            #[cfg(feature = "zstd-compression")]
+            5 => Decompressor::TraceDedup,
             _ => panic!("unknown compressor id {id:?}"),
         }
     }
@@ -49,6 +56,8 @@ impl Decompressor {
             Self::Lz4 => 1,
             #[cfg(feature = "zstd-compression")]
             Self::Zstd => 4,
+            #[cfg(feature = "zstd-compression")]
+            Self::TraceDedup => 5,
         }
     }
 
@@ -79,6 +88,11 @@ impl Decompressor {
             Self::Lz4 => super::compression_lz4_block::decompress(compressed, decompressed),
             #[cfg(feature = "zstd-compression")]
             Self::Zstd => _context.decompress_zstd(compressed, decompressed),
+            #[cfg(feature = "zstd-compression")]
+            Self::TraceDedup => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a trace_dedup doc store is not made of blocks",
+            )),
         }
     }
 }
@@ -88,14 +102,16 @@ mod context {
     use std::io;
     use std::sync::{Arc, Mutex};
 
+    use once_cell::sync::OnceCell;
     use zstd::dict::DecoderDictionary;
     use zstd::zstd_safe::DCtx;
 
-    use crate::store::{compression_zstd_block, dictionary_cache};
+    use crate::store::{compression_zstd_block, dictionary_cache, trace_dedup};
 
     pub(crate) struct DecompressionContext {
         zstd: Mutex<Vec<DCtx<'static>>>,
         prepared_dictionary: Option<DecoderDictionary<'static>>,
+        trace_dedup: OnceCell<Arc<trace_dedup::Shared>>,
     }
 
     impl DecompressionContext {
@@ -118,10 +134,20 @@ mod context {
             Self {
                 prepared_dictionary: dictionary.as_deref().map(DecoderDictionary::copy),
                 zstd: Mutex::new(Vec::new()),
+                trace_dedup: OnceCell::new(),
             }
         }
 
-        pub(super) fn decompress_zstd(
+        /// Where a `trace_dedup` store keeps its parsed metadata, so that it is read once per
+        /// segment rather than once per reader. A context with a dictionary is shared by every
+        /// segment that uses the dictionary (see `load`), so it has no such place.
+        pub(crate) fn trace_dedup_slot(&self) -> Option<&OnceCell<Arc<trace_dedup::Shared>>> {
+            self.prepared_dictionary
+                .is_none()
+                .then_some(&self.trace_dedup)
+        }
+
+        pub(crate) fn decompress_zstd(
             &self,
             compressed: &[u8],
             decompressed: &mut Vec<u8>,
@@ -346,6 +372,13 @@ mod tests {
         assert_eq!(
             Decompressor::from(Compressor::Zstd(Default::default())),
             Decompressor::Zstd
+        );
+        #[cfg(feature = "zstd-compression")]
+        assert_eq!(
+            Decompressor::from_id(
+                Decompressor::from(Compressor::TraceDedup(Default::default())).get_id()
+            ),
+            Decompressor::TraceDedup
         );
     }
 }

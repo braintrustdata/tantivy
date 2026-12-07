@@ -1,0 +1,557 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::io::{self, Write};
+
+use common::{BinarySerializable, CountingWriter, OwnedBytes, TerminatingWrite};
+use zstd::bulk::Compressor;
+use zstd::zstd_safe::CParameter;
+
+use super::columnar::PageBuilder;
+use super::doc_layout::{append_sort_key, split_doc, Leaf};
+use super::extent::{restored_dictionary, ExtentWriter};
+use super::reader::TraceDedupReader;
+use super::spill::SpillBuffer;
+use super::{
+    write_vint, zigzag, DIRECTORY_BLOCK_DOCS, DIRECTORY_COMPRESSION_LEVEL, FORMAT_VERSION,
+    MAX_COLUMNAR_PAGE_DOCS_BYTES, MAX_COLUMNAR_VALUE, MAX_DICTIONARY, PAGE_SIZE, SMALL_DOC,
+};
+use crate::directory::WritePtr;
+use crate::fastfield::AliveBitSet;
+use crate::store::compression_zstd_block;
+use crate::store::footer::DocStoreFooter;
+use crate::store::{Decompressor, ZstdEncoderParameters};
+use crate::DocId;
+
+/// Bytes of buffered documents, and separately of log and of columnar pages, held in memory
+/// before they move to a temporary file. An index writer counts the documents held in memory
+/// towards its memory budget, and several merges can be writing at once.
+const SPILL_LIMIT: usize = 64 << 20;
+
+/// Documents with more values than this go to the extent log. Assigning columns to a new
+/// skeleton is quadratic in its values.
+const MAX_COLUMNAR_VALUES: usize = 1024;
+
+/// A columnar dictionary is only built once there are this many pages to sample from.
+const MIN_PAGES_FOR_DICTIONARY: usize = 64;
+
+/// Pages whose content seeds the columnar dictionary.
+const DICTIONARY_SAMPLE_PAGES: usize = 16;
+
+const METADATA_COMPRESSION_LEVEL: i32 = 9;
+
+fn compressor(
+    level: Option<i32>,
+    dictionary: &[u8],
+    parameters: &ZstdEncoderParameters,
+) -> io::Result<Compressor<'static>> {
+    let dictionary = (!dictionary.is_empty()).then_some(dictionary);
+    let mut compressor = compression_zstd_block::new_compressor(level, dictionary, parameters)?;
+    compressor.set_parameter(CParameter::ChecksumFlag(true))?;
+    Ok(compressor)
+}
+
+fn write_block(
+    out: &mut CountingWriter<WritePtr>,
+    raw: &[u8],
+    compressor: &mut Compressor<'static>,
+    buffer: &mut Vec<u8>,
+) -> io::Result<u64> {
+    compression_zstd_block::compress(raw, buffer, compressor)?;
+    out.write_all(buffer)?;
+    Ok(buffer.len() as u64)
+}
+
+fn invalid_input(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// The live documents of a store that is being merged, in the order it keeps them, each under
+/// the id it gets in the merged segment when the store's documents start at `first_id`.
+fn renumbered<'a>(
+    reader: &'a TraceDedupReader,
+    alive_bitset: Option<&'a AliveBitSet>,
+    first_id: DocId,
+) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
+    let live_before: Option<Vec<DocId>> = alive_bitset.map(|bitset| {
+        let mut live = 0;
+        (0..reader.num_docs())
+            .map(|doc| {
+                live += DocId::from(bitset.is_alive(doc));
+                live - DocId::from(bitset.is_alive(doc))
+            })
+            .collect()
+    });
+    reader.iter_in_layout_order(alive_bitset).map(move |doc| {
+        let (doc, bytes) = doc?;
+        let live_before = live_before.as_ref().map_or(doc, |live| live[doc as usize]);
+        Ok((first_id + live_before, bytes))
+    })
+}
+
+/// Takes documents in the order they are laid out and routes each to the columnar pages or
+/// the extent log. Holds pages and log, never the documents.
+struct Layout {
+    num_docs: usize,
+    /// One bit per layout position, set for documents stored in columnar pages.
+    is_columnar: Vec<u64>,
+    builder: PageBuilder,
+    /// Bytes of the documents in the page being built.
+    page_docs_bytes: usize,
+    columnar_pages: SpillBuffer,
+    /// Per columnar page: uncompressed length and document count.
+    columnar_sizes: Vec<(usize, usize)>,
+    skeleton: Vec<u8>,
+    leaves: Vec<Leaf>,
+    extents: ExtentWriter,
+}
+
+impl Layout {
+    fn new(spill_limit: usize) -> Self {
+        Layout {
+            num_docs: 0,
+            is_columnar: Vec::new(),
+            builder: PageBuilder::default(),
+            page_docs_bytes: 0,
+            columnar_pages: SpillBuffer::new(spill_limit),
+            columnar_sizes: Vec::new(),
+            skeleton: Vec::new(),
+            leaves: Vec::new(),
+            extents: ExtentWriter::new(spill_limit),
+        }
+    }
+
+    fn finish_page(&mut self) -> io::Result<()> {
+        self.page_docs_bytes = 0;
+        let docs = self.builder.docs();
+        let page = self.builder.finish();
+        self.columnar_sizes.push((page.len(), docs));
+        self.columnar_pages.write(&page)
+    }
+
+    fn add(&mut self, doc: &[u8]) -> io::Result<()> {
+        let position = self.num_docs;
+        self.num_docs += 1;
+        if position % 64 == 0 {
+            self.is_columnar.push(0);
+        }
+        // Small documents without long values go to columnar pages, the rest to the log.
+        let fits = doc.len() < SMALL_DOC
+            && split_doc(doc, &mut self.skeleton, &mut self.leaves).is_some()
+            && self.leaves.len() <= MAX_COLUMNAR_VALUES
+            && self
+                .leaves
+                .iter()
+                .all(|leaf| leaf.len <= MAX_COLUMNAR_VALUE)
+            && self.builder.add(doc, &self.skeleton, &self.leaves);
+        if !fits {
+            return self.extents.add(doc);
+        }
+        self.is_columnar[position / 64] |= 1 << (position % 64);
+        self.page_docs_bytes += doc.len();
+        if self.builder.bytes() >= PAGE_SIZE || self.page_docs_bytes >= MAX_COLUMNAR_PAGE_DOCS_BYTES
+        {
+            self.finish_page()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct TraceDedupWriter {
+    out: CountingWriter<WritePtr>,
+    level: Option<i32>,
+    parameters: ZstdEncoderParameters,
+    /// Ids of the fields documents are sorted by, most significant first.
+    cluster_fields: Vec<u32>,
+    /// Documents that arrived in no particular order, kept until `close` can sort them.
+    docs: SpillBuffer,
+    /// Where each buffered document starts in `docs`, plus the total length.
+    offsets: Vec<u64>,
+    sort_keys: Vec<u8>,
+    sort_key_ends: Vec<u64>,
+    found: Vec<usize>,
+    /// The id of each document: of buffered documents in the order they arrived, and of
+    /// documents that were given in layout order in that order.
+    ids: Vec<u32>,
+    layout: Layout,
+    /// Sort key of the last document that was given in layout order.
+    last_key: Vec<u8>,
+}
+
+impl TraceDedupWriter {
+    pub fn new(
+        out: WritePtr,
+        level: Option<i32>,
+        cluster_fields: Vec<u32>,
+        parameters: ZstdEncoderParameters,
+    ) -> Self {
+        Self::with_spill_limit(out, level, cluster_fields, parameters, SPILL_LIMIT)
+    }
+
+    pub(super) fn with_spill_limit(
+        out: WritePtr,
+        level: Option<i32>,
+        cluster_fields: Vec<u32>,
+        parameters: ZstdEncoderParameters,
+        spill_limit: usize,
+    ) -> Self {
+        TraceDedupWriter {
+            out: CountingWriter::wrap(out),
+            level,
+            parameters,
+            cluster_fields,
+            docs: SpillBuffer::new(spill_limit),
+            offsets: vec![0],
+            sort_keys: Vec::new(),
+            sort_key_ends: Vec::new(),
+            found: Vec::new(),
+            ids: Vec::new(),
+            layout: Layout::new(spill_limit),
+            last_key: Vec::new(),
+        }
+    }
+
+    pub fn mem_usage(&self) -> usize {
+        self.docs.memory_usage()
+            + self.sort_keys.capacity()
+            + (self.offsets.capacity() + self.sort_key_ends.capacity()) * 8
+            + self.ids.capacity() * 4
+    }
+
+    pub fn num_docs(&self) -> u32 {
+        self.ids.len() as u32
+    }
+
+    fn check_fits(&self, doc: &[u8]) -> io::Result<()> {
+        if doc.len() > i32::MAX as usize || self.ids.len() >= u32::MAX as usize {
+            return Err(invalid_input(
+                "document or segment too large for the trace_dedup doc store",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Buffers a document. Its id is the number of documents added before it.
+    pub fn add(&mut self, doc: &[u8]) -> io::Result<()> {
+        self.add_as(self.num_docs(), doc)
+    }
+
+    /// Buffers a document under the given id. Documents may arrive in any order, as long as
+    /// the ids are `0..n` without gaps or repeats by the time the writer is closed.
+    pub fn add_as(&mut self, id: u32, doc: &[u8]) -> io::Result<()> {
+        self.check_fits(doc)?;
+        if self.layout.num_docs > 0 {
+            return Err(invalid_input(
+                "a trace_dedup doc store that was given documents in layout order cannot \
+                 buffer further ones",
+            ));
+        }
+        self.docs.write(doc)?;
+        self.offsets.push(self.docs.len());
+        self.ids.push(id);
+        if !self.cluster_fields.is_empty() {
+            append_sort_key(
+                doc,
+                &self.cluster_fields,
+                &mut self.found,
+                &mut self.sort_keys,
+            );
+            self.sort_key_ends.push(self.sort_keys.len() as u64);
+        }
+        Ok(())
+    }
+
+    /// Writes a document that comes next in layout order, which is by sort key and then by
+    /// id. Such documents are deduplicated as they arrive and are not buffered.
+    fn add_next(&mut self, id: u32, key: &[u8], doc: &[u8]) -> io::Result<()> {
+        self.check_fits(doc)?;
+        let in_order = self.offsets.len() == 1
+            && self
+                .ids
+                .last()
+                .map_or(true, |&last| (self.last_key.as_slice(), last) < (key, id));
+        if !in_order {
+            return Err(invalid_input(
+                "trace_dedup documents were not given in layout order",
+            ));
+        }
+        self.last_key.clear();
+        self.last_key.extend_from_slice(key);
+        self.ids.push(id);
+        self.layout.add(doc)
+    }
+
+    /// Whether `sources` keep their documents in the order this writer lays them out, so
+    /// that `merge` can write them without buffering.
+    pub fn merges_in_layout_order(&self, sources: &[&TraceDedupReader]) -> bool {
+        self.ids.is_empty()
+            && sources
+                .iter()
+                .all(|source| source.cluster_fields() == self.cluster_fields)
+    }
+
+    /// Appends the live documents of `reader`, keeping their order. The documents are
+    /// buffered.
+    pub fn copy(
+        &mut self,
+        reader: &TraceDedupReader,
+        alive_bitset: Option<&AliveBitSet>,
+    ) -> crate::Result<()> {
+        for doc in renumbered(reader, alive_bitset, self.num_docs()) {
+            let (id, bytes) = doc?;
+            self.add_as(id, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Appends the live documents of each of `sources`, one source after the other in
+    /// document id order. `merges_in_layout_order` must hold: every source is then read front
+    /// to back, and the documents are merged by sort key and written as they come.
+    pub fn merge(
+        &mut self,
+        sources: &[(&TraceDedupReader, Option<&AliveBitSet>)],
+    ) -> crate::Result<()> {
+        let mut first_id = self.num_docs();
+        let mut streams = Vec::with_capacity(sources.len());
+        for &(reader, alive_bitset) in sources {
+            streams.push(renumbered(reader, alive_bitset, first_id));
+            first_id +=
+                alive_bitset.map_or(reader.num_docs(), |bitset| bitset.num_alive_docs() as DocId);
+        }
+        let cluster_fields = self.cluster_fields.clone();
+        let mut found = Vec::new();
+        // The next document of each source, and those documents by sort key and id.
+        let mut next: Vec<Option<OwnedBytes>> = vec![None; streams.len()];
+        let mut heap = BinaryHeap::with_capacity(streams.len());
+        let mut advance = |source: usize,
+                           mut key: Vec<u8>,
+                           next: &mut Vec<Option<OwnedBytes>>,
+                           heap: &mut BinaryHeap<Reverse<(Vec<u8>, DocId, usize)>>|
+         -> crate::Result<()> {
+            if let Some(doc) = streams[source].next() {
+                let (id, bytes) = doc?;
+                key.clear();
+                if !cluster_fields.is_empty() {
+                    append_sort_key(&bytes, &cluster_fields, &mut found, &mut key);
+                }
+                next[source] = Some(bytes);
+                heap.push(Reverse((key, id, source)));
+            }
+            Ok(())
+        };
+        for source in 0..sources.len() {
+            advance(source, Vec::new(), &mut next, &mut heap)?;
+        }
+        while let Some(Reverse((key, id, source))) = heap.pop() {
+            let doc = next[source].take().expect("a queued source has a document");
+            self.add_next(id, &key, &doc)?;
+            advance(source, key, &mut next, &mut heap)?;
+        }
+        Ok(())
+    }
+
+    /// Buffered documents, by arrival, in the order they are laid out: by sort key, then by
+    /// id.
+    fn layout_order(&self) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..self.num_docs()).collect();
+        let id = |doc: u32| self.ids[doc as usize];
+        if self.cluster_fields.is_empty() {
+            order.sort_unstable_by_key(|&doc| id(doc));
+            return order;
+        }
+        let key = |doc: u32| {
+            let doc = doc as usize;
+            let start = if doc == 0 {
+                0
+            } else {
+                self.sort_key_ends[doc - 1]
+            };
+            &self.sort_keys[start as usize..self.sort_key_ends[doc] as usize]
+        };
+        order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)).then(id(a).cmp(&id(b))));
+        order
+    }
+
+    /// Lays out and deduplicates the buffered documents, then writes everything and the
+    /// footer.
+    pub fn close(mut self) -> io::Result<()> {
+        if self.offsets.len() > 1 {
+            let order = self.layout_order();
+            let docs = std::mem::replace(&mut self.docs, SpillBuffer::new(0)).freeze()?;
+            for &doc in &order {
+                let doc = doc as usize;
+                self.layout
+                    .add(&docs[self.offsets[doc] as usize..self.offsets[doc + 1] as usize])?;
+            }
+            self.ids = order.iter().map(|&doc| self.ids[doc as usize]).collect();
+        }
+        if self.layout.builder.docs() > 0 {
+            self.layout.finish_page()?;
+        }
+        let TraceDedupWriter {
+            mut out,
+            level,
+            parameters,
+            cluster_fields,
+            ids,
+            layout,
+            ..
+        } = self;
+        let Layout {
+            is_columnar,
+            columnar_pages,
+            columnar_sizes,
+            extents,
+            ..
+        } = layout;
+        let num_docs = ids.len();
+        // Document id -> layout position.
+        let mut positions = vec![u32::MAX; num_docs];
+        for (position, &id) in ids.iter().enumerate() {
+            match positions.get_mut(id as usize) {
+                Some(slot) if *slot == u32::MAX => *slot = position as u32,
+                _ => {
+                    return Err(invalid_input(
+                        "trace_dedup doc store was given a document id twice, or one past the \
+                         number of documents",
+                    ))
+                }
+            }
+        }
+        drop(ids);
+        let mut buffer = Vec::new();
+
+        let columnar_pages = columnar_pages.freeze()?;
+        let mut page_starts = Vec::with_capacity(columnar_sizes.len());
+        let mut start = 0usize;
+        for &(len, _) in &columnar_sizes {
+            page_starts.push(start);
+            start += len;
+        }
+        // The dictionary is the content of a few evenly spaced pages. Pages of one segment
+        // share skeletons and frequent values, and this costs nothing to build.
+        let mut columnar_dictionary = Vec::new();
+        if columnar_sizes.len() >= MIN_PAGES_FOR_DICTIONARY {
+            let stride = columnar_sizes.len() / DICTIONARY_SAMPLE_PAGES;
+            for page in (0..columnar_sizes.len())
+                .step_by(stride)
+                .take(DICTIONARY_SAMPLE_PAGES)
+            {
+                let len = columnar_sizes[page].0;
+                if columnar_dictionary.len() + len > MAX_DICTIONARY {
+                    break;
+                }
+                columnar_dictionary
+                    .extend_from_slice(&columnar_pages[page_starts[page]..page_starts[page] + len]);
+            }
+        }
+        let mut page_compressor = compressor(level, &columnar_dictionary, &parameters)?;
+        let mut columnar_lens = Vec::with_capacity(columnar_sizes.len());
+        for (&start, &(len, _)) in page_starts.iter().zip(&columnar_sizes) {
+            columnar_lens.push(write_block(
+                &mut out,
+                &columnar_pages[start..start + len],
+                &mut page_compressor,
+                &mut buffer,
+            )?);
+        }
+        drop(columnar_pages);
+
+        let (log, recipes, restored) = extents.finish();
+        let log_dictionary = restored_dictionary(&restored, &log, MAX_DICTIONARY);
+        drop(restored);
+        let mut page_compressor = compressor(level, &log_dictionary, &parameters)?;
+        let mut log_lens = Vec::with_capacity((log.len() / PAGE_SIZE as u64) as usize + 1);
+        for page in log.pages(PAGE_SIZE) {
+            log_lens.push(write_block(
+                &mut out,
+                page,
+                &mut page_compressor,
+                &mut buffer,
+            )?);
+        }
+        let log_len = log.len();
+        drop(log);
+
+        // Directory: the extents of each large document, in layout order. Offsets are stored
+        // relative to the end of the previous extent, which is zero for most of them.
+        let mut directory_compressor =
+            compressor(Some(DIRECTORY_COMPRESSION_LEVEL), &[], &Default::default())?;
+        let mut directory_lens = Vec::with_capacity(recipes.len() / DIRECTORY_BLOCK_DOCS + 1);
+        let (mut block, mut recipe) = (Vec::new(), Vec::new());
+        for first in (0..recipes.len()).step_by(DIRECTORY_BLOCK_DOCS) {
+            block.clear();
+            for doc in first..recipes.len().min(first + DIRECTORY_BLOCK_DOCS) {
+                recipe.clear();
+                let mut previous_end = 0i64;
+                for &(offset, len) in recipes.of(doc) {
+                    write_vint(&mut recipe, zigzag(offset as i64 - previous_end));
+                    write_vint(&mut recipe, u64::from(len));
+                    previous_end = offset as i64 + i64::from(len);
+                }
+                write_vint(&mut block, recipe.len() as u64);
+                block.extend_from_slice(&recipe);
+            }
+            directory_lens.push(write_block(
+                &mut out,
+                &block,
+                &mut directory_compressor,
+                &mut buffer,
+            )?);
+        }
+        drop(recipes);
+
+        let mut metadata = vec![FORMAT_VERSION];
+        write_vint(&mut metadata, num_docs as u64);
+        write_vint(&mut metadata, PAGE_SIZE as u64);
+        write_vint(&mut metadata, log_len);
+        write_vint(&mut metadata, DIRECTORY_BLOCK_DOCS as u64);
+        write_vint(&mut metadata, cluster_fields.len() as u64);
+        for &field in &cluster_fields {
+            write_vint(&mut metadata, u64::from(field));
+        }
+        write_vint(&mut metadata, columnar_lens.len() as u64);
+        for (&len, &(_, docs_in_page)) in columnar_lens.iter().zip(&columnar_sizes) {
+            write_vint(&mut metadata, len);
+            write_vint(&mut metadata, docs_in_page as u64);
+        }
+        write_vint(&mut metadata, log_lens.len() as u64);
+        for &len in &log_lens {
+            write_vint(&mut metadata, len);
+        }
+        write_vint(&mut metadata, directory_lens.len() as u64);
+        for &len in &directory_lens {
+            write_vint(&mut metadata, len);
+        }
+        // The position map is left out when documents are laid out in id order.
+        let reordered = positions
+            .iter()
+            .enumerate()
+            .any(|(id, &position)| id != position as usize);
+        metadata.push(u8::from(reordered));
+        if reordered {
+            let mut previous = -1i64;
+            for &position in &positions {
+                write_vint(&mut metadata, zigzag(i64::from(position) - previous - 1));
+                previous = i64::from(position);
+            }
+        }
+        metadata.push(u8::from(!columnar_lens.is_empty()));
+        if !columnar_lens.is_empty() {
+            for word in &is_columnar {
+                metadata.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        write_vint(&mut metadata, columnar_dictionary.len() as u64);
+        metadata.extend_from_slice(&columnar_dictionary);
+        write_vint(&mut metadata, log_dictionary.len() as u64);
+        metadata.extend_from_slice(&log_dictionary);
+
+        let metadata_offset = out.written_bytes();
+        let mut metadata_compressor =
+            compressor(Some(METADATA_COMPRESSION_LEVEL), &[], &Default::default())?;
+        write_block(&mut out, &metadata, &mut metadata_compressor, &mut buffer)?;
+        DocStoreFooter::new(metadata_offset, Decompressor::TraceDedup, false)
+            .serialize(&mut out)?;
+        out.terminate()
+    }
+}
