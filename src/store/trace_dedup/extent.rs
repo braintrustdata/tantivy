@@ -23,18 +23,16 @@ const WINDOW: usize = 32;
 /// Longest run of unmatched bytes held back before it is written out.
 const MAX_PENDING_LITERAL: usize = 8192;
 
-/// One anchor is kept per `2^bits` bytes on average.
-const SAMPLE_BITS: RangeInclusive<u32> = 5..=7;
+/// One anchor is kept per `2^bits` bytes of stored content on average. A repeat is only stored
+/// as a reference when it is at least [`MIN_MATCH`] bytes long, so denser anchors find little
+/// more, and each one costs a lookup that misses the cache once the index is large.
+const SAMPLE_BITS: RangeInclusive<u32> = 7..=10;
 
-/// One anchor per 32 bytes for the first 8 GiB of documents, then half as many for each
-/// further factor of four, which keeps the anchor index in the low hundreds of megabytes.
-fn sample_bits(bytes_added: u64) -> u32 {
-    match bytes_added >> 30 {
-        0..=8 => 5,
-        9..=32 => 6,
-        _ => 7,
-    }
-}
+/// The anchors are thinned to half whenever there are more than this many, until they are at
+/// their sparsest. Only content that is stored adds anchors, so a segment that repeats itself
+/// keeps the densest sampling, and one that does not keeps its index near 150 MB until it
+/// holds several gigabytes of content that appears nowhere else.
+const MAX_ANCHORS: usize = if cfg!(test) { 1 << 10 } else { 7 << 20 };
 
 /// The rolling hash shifts left by one per byte, so bit `i` depends on the last `i + 1` bytes.
 /// Testing bits just below the window keeps an anchor a function of exactly the window.
@@ -213,11 +211,8 @@ impl ExtentWriter {
         }
     }
 
-    /// Thins the anchors out as the segment grows.
+    /// Keeps the anchors that are still sampled at one per `2^sample_bits` bytes.
     fn resample(&mut self, sample_bits: u32) {
-        if sample_bits == self.sample_bits {
-            return;
-        }
         self.sample_bits = sample_bits;
         let strength = u64::from(sample_bits - SAMPLE_BITS.start());
         self.anchors.retain(|_, anchor| *anchor & 3 >= strength);
@@ -429,7 +424,9 @@ impl ExtentWriter {
     pub fn add(&mut self, doc: &[u8]) -> io::Result<()> {
         let id = self.recipes.len();
         let base = self.doc_starts[id];
-        self.resample(sample_bits(base));
+        if self.anchors.len() > MAX_ANCHORS && self.sample_bits < *SAMPLE_BITS.end() {
+            self.resample(self.sample_bits + 1);
+        }
         self.doc_starts.push(base + doc.len() as u64);
         self.recipes.begin();
         self.find_matches(doc);
