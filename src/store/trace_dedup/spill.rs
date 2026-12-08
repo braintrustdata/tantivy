@@ -3,22 +3,42 @@
 
 use std::io;
 use std::ops::Deref;
+use std::path::Path;
+use std::sync::Arc;
+
+/// When scratch space moves from memory to disk, and where its files go.
+#[derive(Clone)]
+pub(super) struct Spill {
+    /// The number of bytes a buffer keeps in memory before it moves to disk. Builds without
+    /// the `mmap` feature never spill.
+    pub limit: usize,
+    /// The directory the unnamed temporary files are created in, or the system's when `None`.
+    pub dir: Option<Arc<Path>>,
+}
+
+impl Spill {
+    #[cfg(feature = "mmap")]
+    fn file(&self) -> io::Result<std::fs::File> {
+        match &self.dir {
+            Some(dir) => tempfile::tempfile_in(dir),
+            None => tempfile::tempfile(),
+        }
+    }
+}
 
 pub(super) struct SpillBuffer {
     memory: Vec<u8>,
-    limit: usize,
+    spill: Spill,
     len: u64,
     #[cfg(feature = "mmap")]
     file: Option<io::BufWriter<std::fs::File>>,
 }
 
 impl SpillBuffer {
-    /// `limit` is the number of bytes kept in memory before spilling to disk. Builds without
-    /// the `mmap` feature never spill.
-    pub fn new(limit: usize) -> Self {
+    pub fn new(spill: Spill) -> Self {
         SpillBuffer {
             memory: Vec::new(),
-            limit,
+            spill,
             len: 0,
             #[cfg(feature = "mmap")]
             file: None,
@@ -38,8 +58,8 @@ impl SpillBuffer {
         #[cfg(feature = "mmap")]
         {
             use std::io::Write;
-            if self.file.is_none() && self.memory.len() + bytes.len() > self.limit {
-                let mut file = io::BufWriter::with_capacity(1 << 20, tempfile::tempfile()?);
+            if self.file.is_none() && self.memory.len() + bytes.len() > self.spill.limit {
+                let mut file = io::BufWriter::with_capacity(1 << 20, self.spill.file()?);
                 file.write_all(&self.memory)?;
                 self.memory = Vec::new();
                 self.file = Some(file);
@@ -97,13 +117,13 @@ enum Chunk {
 }
 
 /// Scratch space that can be read at any offset while it grows. Chunks are kept in memory up
-/// to `limit` bytes, and later ones are mapped from an unnamed temporary file. Builds without
+/// to the spill limit, and later ones are mapped from an unnamed temporary file. Builds without
 /// the `mmap` feature keep everything in memory.
 pub(super) struct ChunkedBuffer {
     chunks: Vec<Chunk>,
     len: u64,
     #[cfg_attr(not(feature = "mmap"), allow(dead_code))]
-    limit: usize,
+    spill: Spill,
     #[cfg(feature = "mmap")]
     file: Option<std::fs::File>,
     #[cfg(feature = "mmap")]
@@ -111,11 +131,11 @@ pub(super) struct ChunkedBuffer {
 }
 
 impl ChunkedBuffer {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(spill: Spill) -> Self {
         ChunkedBuffer {
             chunks: Vec::new(),
             len: 0,
-            limit,
+            spill,
             #[cfg(feature = "mmap")]
             file: None,
             #[cfg(feature = "mmap")]
@@ -129,10 +149,10 @@ impl ChunkedBuffer {
 
     fn new_chunk(&mut self) -> io::Result<Chunk> {
         #[cfg(feature = "mmap")]
-        if (self.chunks.len() + 1) * CHUNK > self.limit {
+        if (self.chunks.len() + 1) * CHUNK > self.spill.limit {
             let file = match &self.file {
                 Some(file) => file,
-                None => self.file.insert(tempfile::tempfile()?),
+                None => self.file.insert(self.spill.file()?),
             };
             let offset = self.mapped_chunks * CHUNK as u64;
             file.set_len(offset + CHUNK as u64)?;

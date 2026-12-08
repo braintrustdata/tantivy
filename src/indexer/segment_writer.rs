@@ -518,6 +518,10 @@ fn remap_and_write(
             serializer.segment().index().docstore_zstd_parameters(),
             &serializer.segment().schema(),
         )?;
+        let store_writer = match serializer.segment().index().docstore_temp_dir() {
+            Some(dir) => store_writer.with_temp_dir(dir),
+            None => store_writer,
+        };
         let old_store_writer = std::mem::replace(&mut serializer.store_writer, store_writer);
         old_store_writer.close()?;
         let store_read = StoreReader::open(

@@ -52,7 +52,7 @@ impl SegmentSerializer {
             let dictionary = settings
                 .docstore_compression
                 .resolve_dictionary(segment.index().directory())?;
-            StoreWriter::new_with_schema(
+            let store_writer = StoreWriter::new_with_schema(
                 store_write,
                 settings.docstore_compression,
                 settings.docstore_blocksize,
@@ -60,7 +60,11 @@ impl SegmentSerializer {
                 dictionary,
                 segment.index().docstore_zstd_parameters(),
                 &segment.schema(),
-            )?
+            )?;
+            match segment.index().docstore_temp_dir() {
+                Some(dir) => store_writer.with_temp_dir(dir),
+                None => store_writer,
+            }
         };
 
         let fast_field_write = segment.open_write(SegmentComponent::FastFields)?;

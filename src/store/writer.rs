@@ -1,4 +1,5 @@
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use common::BinarySerializable;
@@ -99,6 +100,18 @@ impl StoreWriter {
             parameters,
             Some(schema),
         )
+    }
+
+    /// Creates the temporary files of a [`Compressor::TraceDedup`] writer in `dir` instead of
+    /// the system's temporary directory. Other writers have none. Call it before adding
+    /// documents.
+    pub fn with_temp_dir(mut self, _dir: &Path) -> Self {
+        self.sink = match self.sink {
+            #[cfg(feature = "zstd-compression")]
+            Sink::TraceDedup(writer) => Sink::TraceDedup(writer.with_temp_dir(_dir)),
+            sink => sink,
+        };
+        self
     }
 
     fn new_with_optional_schema(

@@ -319,6 +319,24 @@ fn buffers_spill_to_disk() {
     docs.extend(small_spans(&schema, 3000));
     let (reader, _) = write(&docs, cluster_fields(&schema), 4096);
     assert_reads_back(&docs, &reader);
+
+    // The temporary files go to the directory the writer was given: one that is missing fails
+    // the write, and one that exists holds them.
+    let spill_into = |dir: &Path| {
+        let directory = RamDirectory::create();
+        let out = directory.open_write(Path::new("store")).unwrap();
+        let mut writer =
+            TraceDedupWriter::with_spill_limit(out, None, Vec::new(), Default::default(), 4096)
+                .with_temp_dir(dir);
+        docs.iter()
+            .try_for_each(|doc| writer.add(doc))
+            .and_then(|()| writer.close())
+            .map(|()| directory.open_read(Path::new("store")).unwrap())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    assert!(spill_into(&dir.path().join("missing")).is_err());
+    let reader = StoreReader::open(spill_into(dir.path()).unwrap(), 10, None).unwrap();
+    assert_reads_back(&docs, &reader);
 }
 
 #[test]

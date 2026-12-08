@@ -14,7 +14,7 @@ use std::ops::RangeInclusive;
 
 use rustc_hash::FxHashMap;
 
-use super::spill::ChunkedBuffer;
+use super::spill::{ChunkedBuffer, Spill};
 use super::{gear_table, hash64, MIN_MATCH, MIN_PAGE_USE, PAGE_SIZE};
 
 /// Bytes hashed to decide whether a position is an anchor, and fingerprinted to look it up.
@@ -156,9 +156,9 @@ pub(super) struct ExtentWriter {
 }
 
 impl ExtentWriter {
-    pub fn new(spill_limit: usize) -> Self {
+    pub fn new(spill: Spill) -> Self {
         ExtentWriter {
-            log: ChunkedBuffer::new(spill_limit),
+            log: ChunkedBuffer::new(spill),
             doc_starts: vec![0],
             anchors: FxHashMap::default(),
             gear: gear_table(),
