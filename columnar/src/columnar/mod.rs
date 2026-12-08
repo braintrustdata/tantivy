@@ -9,6 +9,8 @@ pub use column_type::{ColumnType, HasAssociatedColumnType};
 pub use merge::merge_columnar_for_fuzzing;
 #[cfg(test)]
 pub(crate) use merge::ColumnTypeCategory;
-pub use merge::{merge_columnar, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder};
+pub use merge::{
+    merge_columnar, merge_columnar_filtered, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder,
+};
 pub use reader::ColumnarReader;
 pub use writer::ColumnarWriter;

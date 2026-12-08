@@ -42,7 +42,7 @@ impl<D: Document> SingleSegmentIndexWriter<D> {
 
     pub fn finalize(self) -> crate::Result<Index> {
         let max_doc = self.segment_writer.max_doc();
-        self.segment_writer.finalize()?;
+        let (_, attributes) = self.segment_writer.finalize()?;
         let dictionary_path = self
             .segment
             .index()
@@ -53,7 +53,8 @@ impl<D: Document> SingleSegmentIndexWriter<D> {
         let segment: Segment = self
             .segment
             .with_max_doc(max_doc)
-            .with_docstore_dictionary_path(dictionary_path);
+            .with_docstore_dictionary_path(dictionary_path)
+            .with_attributes(attributes);
         let index = segment.index();
         let index_meta = IndexMeta {
             index_settings: index.settings().clone(),

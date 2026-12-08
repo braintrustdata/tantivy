@@ -212,7 +212,7 @@ fn index_documents<D: Document>(
     // the worker thread.
     assert!(max_doc > 0);
 
-    let doc_opstamps: Vec<Opstamp> = segment_writer.finalize()?;
+    let (doc_opstamps, attributes) = segment_writer.finalize()?;
 
     let dictionary_path = segment
         .index()
@@ -222,7 +222,8 @@ fn index_documents<D: Document>(
         .map(str::to_string);
     let segment_with_max_doc = segment
         .with_max_doc(max_doc)
-        .with_docstore_dictionary_path(dictionary_path);
+        .with_docstore_dictionary_path(dictionary_path)
+        .with_attributes(attributes);
 
     let alive_bitset_opt = apply_deletes(&segment_with_max_doc, &mut delete_cursor, &doc_opstamps)?;
 

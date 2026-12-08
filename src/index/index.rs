@@ -22,6 +22,7 @@ use crate::indexer::{IndexWriter, SingleSegmentIndexWriter};
 use crate::reader::{IndexReader, IndexReaderBuilder};
 use crate::schema::document::Document;
 use crate::schema::{Field, FieldType, Schema};
+use crate::segment_attributes::SegmentAttributesHook;
 use crate::tokenizer::{TextAnalyzer, TokenizerManager};
 use crate::SegmentReader;
 
@@ -291,6 +292,7 @@ pub struct Index {
     fast_field_tokenizers: TokenizerManager,
     inventory: SegmentMetaInventory,
     segment_artifact_providers: Arc<RwLock<Vec<Arc<dyn SegmentArtifactProvider>>>>,
+    segment_attributes_hook: Arc<RwLock<Option<Arc<dyn SegmentAttributesHook>>>>,
 }
 
 impl Index {
@@ -416,6 +418,7 @@ impl Index {
             executor: Arc::new(Executor::single_thread()),
             inventory,
             segment_artifact_providers: Arc::new(RwLock::new(Vec::new())),
+            segment_attributes_hook: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -506,6 +509,23 @@ impl Index {
             .expect("segment artifact provider lock should not be poisoned");
         providers.retain(|existing| existing.id() != provider.id());
         providers.push(provider);
+    }
+
+    /// Sets the hook that computes segment attributes and chooses the fast field columns kept
+    /// when segments are flushed or merged.
+    pub fn set_segment_attributes_hook(&self, hook: Arc<dyn SegmentAttributesHook>) {
+        *self
+            .segment_attributes_hook
+            .write()
+            .expect("segment attributes hook lock should not be poisoned") = Some(hook);
+    }
+
+    /// Returns the hook set with `set_segment_attributes_hook`, if any.
+    pub fn segment_attributes_hook(&self) -> Option<Arc<dyn SegmentAttributesHook>> {
+        self.segment_attributes_hook
+            .read()
+            .expect("segment attributes hook lock should not be poisoned")
+            .clone()
     }
 
     /// Returns the currently registered segment artifact providers.

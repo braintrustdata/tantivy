@@ -76,6 +76,11 @@ impl DictionaryBuilder {
         Ok(TermIdMapping { unordered_to_ord })
     }
 
+    /// Returns the smallest term recorded, if any.
+    pub fn min_term<'a>(&'a self, arena: &'a MemoryArena) -> Option<&'a [u8]> {
+        self.dict.iter(arena).map(|(term, _)| term).min()
+    }
+
     pub(crate) fn mem_usage(&self) -> usize {
         self.dict.mem_usage()
     }

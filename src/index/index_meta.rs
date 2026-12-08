@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::SegmentComponent;
 use crate::index::SegmentId;
 use crate::schema::Schema;
+use crate::segment_attributes::SegmentAttributes;
 use crate::store::Compressor;
 use crate::{Inventory, Opstamp, TrackedObject};
 
@@ -40,6 +41,7 @@ impl SegmentMetaInventory {
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: None,
             docstore_dictionary_path: None,
+            attributes: SegmentAttributes::new(),
         };
         SegmentMeta::from(self.inventory.track(inner))
     }
@@ -221,6 +223,7 @@ impl SegmentMeta {
             deletes: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             docstore_dictionary_path: inner_meta.docstore_dictionary_path.clone(),
+            attributes: inner_meta.attributes.clone(),
         });
         SegmentMeta { tracked }
     }
@@ -242,6 +245,7 @@ impl SegmentMeta {
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: Some(delete_meta),
             docstore_dictionary_path: inner_meta.docstore_dictionary_path.clone(),
+            attributes: inner_meta.attributes.clone(),
         });
         SegmentMeta { tracked }
     }
@@ -259,6 +263,28 @@ impl SegmentMeta {
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: inner_meta.deletes.clone(),
             docstore_dictionary_path: dictionary_path,
+            attributes: inner_meta.attributes.clone(),
+        });
+        SegmentMeta { tracked }
+    }
+
+    /// Returns the attributes computed by the index's `SegmentAttributesHook` when this segment
+    /// was flushed or merged. Empty when no hook was set.
+    pub fn attributes(&self) -> &SegmentAttributes {
+        &self.tracked.attributes
+    }
+
+    /// Sets the segment's attributes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_attributes(self, attributes: SegmentAttributes) -> SegmentMeta {
+        let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
+            segment_id: inner_meta.segment_id,
+            max_doc: inner_meta.max_doc,
+            include_temp_doc_store: Arc::new(AtomicBool::new(true)),
+            deletes: inner_meta.deletes.clone(),
+            docstore_dictionary_path: inner_meta.docstore_dictionary_path.clone(),
+            attributes,
         });
         SegmentMeta { tracked }
     }
@@ -283,6 +309,9 @@ struct InnerSegmentMeta {
     /// dictionary registry/catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     docstore_dictionary_path: Option<String>,
+    /// See `SegmentMeta::attributes`.
+    #[serde(default, skip_serializing_if = "SegmentAttributes::is_empty")]
+    attributes: SegmentAttributes,
 }
 fn default_temp_store() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
