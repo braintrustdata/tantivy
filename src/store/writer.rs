@@ -293,27 +293,18 @@ impl StoreWriter {
 
     /// Appends the live documents of every store in `sources`, one store after the other.
     ///
-    /// A [`Compressor::TraceDedup`] writer merges stores that sort their documents by the
-    /// same fields as it does without buffering their documents. It has to be empty for
-    /// that.
+    /// An empty [`Compressor::TraceDedup`] writer lays the documents out as it reads them and
+    /// takes no further documents afterwards. Stores that sort their documents by the same
+    /// fields as it does are read front to back. The others are read once to sort their
+    /// documents, and their large documents a second time, in place of buffering them.
     pub fn copy_all(
         &mut self,
         sources: &[(&StoreReader, Option<&AliveBitSet>)],
     ) -> crate::Result<()> {
         #[cfg(feature = "zstd-compression")]
         if let Sink::TraceDedup(writer) = &mut self.sink {
-            let readers: Option<Vec<_>> = sources
-                .iter()
-                .map(|(source, _)| source.trace_dedup())
-                .collect();
-            if let Some(readers) = readers.filter(|readers| writer.merges_in_layout_order(readers))
-            {
-                let sources: Vec<_> = readers
-                    .into_iter()
-                    .zip(sources)
-                    .map(|(reader, &(_, alive_bitset))| (reader, alive_bitset))
-                    .collect();
-                return writer.merge(&sources);
+            if writer.is_empty() {
+                return writer.merge(sources);
             }
         }
         for &(source, alive_bitset) in sources {

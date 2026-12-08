@@ -135,6 +135,10 @@ fn write_file(docs: &[Vec<u8>], cluster_fields: Vec<u32>, spill_limit: usize) ->
 }
 
 fn zstd_store_len(docs: &[Vec<u8>]) -> usize {
+    write_zstd_file(docs).len()
+}
+
+fn write_zstd_file(docs: &[Vec<u8>]) -> FileSlice {
     let directory = RamDirectory::create();
     let path = Path::new("store");
     let mut writer = StoreWriter::new(
@@ -149,7 +153,24 @@ fn zstd_store_len(docs: &[Vec<u8>]) -> usize {
         writer.store_bytes(doc).unwrap();
     }
     writer.close().unwrap();
-    directory.open_read(path).unwrap().len()
+    directory.open_read(path).unwrap()
+}
+
+/// A writer for `merged` that sorts by trace and creation time, the way merges write.
+fn merge_target(directory: &RamDirectory, schema: &Schema) -> StoreWriter {
+    StoreWriter::new_with_schema(
+        directory.open_write(Path::new("merged")).unwrap(),
+        Compressor::TraceDedup(TraceDedupCompressor {
+            compression_level: None,
+            cluster_by: vec!["trace".to_string(), "created".to_string()],
+        }),
+        16384,
+        false,
+        None,
+        &Default::default(),
+        schema,
+    )
+    .unwrap()
 }
 
 fn assert_reads_back(docs: &[Vec<u8>], reader: &StoreReader) {
@@ -326,20 +347,7 @@ fn merging_stores_matches_writing_their_documents_together() {
     let mut docs = growing_traces(&schema, 6, 20);
     docs.extend(small_spans(&schema, 2000));
     let directory = RamDirectory::create();
-    let path = Path::new("merged");
-    let mut writer = StoreWriter::new_with_schema(
-        directory.open_write(path).unwrap(),
-        Compressor::TraceDedup(TraceDedupCompressor {
-            compression_level: None,
-            cluster_by: vec!["trace".to_string(), "created".to_string()],
-        }),
-        16384,
-        false,
-        None,
-        &Default::default(),
-        &schema,
-    )
-    .unwrap();
+    let mut writer = merge_target(&directory, &schema);
     let mut sources = Vec::new();
     let mut survivors = Vec::new();
     for part in docs.chunks(docs.len() / 3 + 1) {
@@ -365,7 +373,55 @@ fn merging_stores_matches_writing_their_documents_together() {
     // only the ids are kept.
     assert!(writer.mem_usage() <= survivors.len() * 8 + 8);
     writer.close().unwrap();
-    let file = directory.open_read(path).unwrap();
+    let file = directory.open_read(Path::new("merged")).unwrap();
+    let (_, written_together) = write(&survivors, cluster_fields(&schema), usize::MAX);
+    assert_eq!(file.len(), written_together);
+    assert_reads_back(&survivors, &StoreReader::open(file, 10, None).unwrap());
+}
+
+#[test]
+fn merging_stores_in_another_order_matches_writing_their_documents_together() {
+    let schema = schema();
+    let mut docs = growing_traces(&schema, 6, 40);
+    docs.extend(small_spans(&schema, 2000));
+    let parts: Vec<_> = docs.chunks(docs.len() / 3 + 1).collect();
+    // A block store, a store laid out the way the target is, and one sorted by no field.
+    let readers = [
+        StoreReader::open(write_zstd_file(parts[0]), 1, None).unwrap(),
+        write(parts[1], cluster_fields(&schema), usize::MAX).0,
+        write(parts[2], Vec::new(), usize::MAX).0,
+    ];
+    let mut alive = Vec::new();
+    let mut survivors = Vec::new();
+    for part in &parts {
+        let deleted: Vec<u32> = (0..part.len() as u32).filter(|id| id % 5 == 2).collect();
+        survivors.extend(
+            part.iter()
+                .enumerate()
+                .filter(|(id, _)| id % 5 != 2)
+                .map(|(_, doc)| doc.clone()),
+        );
+        alive.push(AliveBitSet::for_test_from_deleted_docs(
+            &deleted,
+            part.len() as u32,
+        ));
+    }
+    let sources: Vec<_> = readers
+        .iter()
+        .zip(&alive)
+        .map(|(reader, alive)| (reader, Some(alive)))
+        .collect();
+    let directory = RamDirectory::create();
+    let mut writer = merge_target(&directory, &schema);
+    writer.copy_all(&sources).unwrap();
+    // The block store is read front to back once, and then once more for each large document.
+    let blocks = readers[0].block_checkpoints().count();
+    let large = parts[0].iter().filter(|doc| doc.len() >= 32 << 10).count();
+    assert!(large > 20);
+    assert!(readers[0].cache_stats().cache_misses >= blocks + large * 4 / 5 - 1);
+    assert!(writer.mem_usage() <= survivors.len() * 8 + 8);
+    writer.close().unwrap();
+    let file = directory.open_read(Path::new("merged")).unwrap();
     let (_, written_together) = write(&survivors, cluster_fields(&schema), usize::MAX);
     assert_eq!(file.len(), written_together);
     assert_reads_back(&survivors, &StoreReader::open(file, 10, None).unwrap());

@@ -18,7 +18,7 @@ use super::{
 use crate::directory::WritePtr;
 use crate::fastfield::AliveBitSet;
 use crate::store::footer::DocStoreFooter;
-use crate::store::{compression_zstd_block, Decompressor, ZstdEncoderParameters};
+use crate::store::{compression_zstd_block, Decompressor, StoreReader, ZstdEncoderParameters};
 use crate::DocId;
 
 /// Bytes of buffered documents, and separately of log and of columnar pages, held in memory
@@ -37,6 +37,14 @@ const MIN_PAGES_FOR_DICTIONARY: usize = 64;
 const DICTIONARY_SAMPLE_PAGES: usize = 16;
 
 const METADATA_COMPRESSION_LEVEL: i32 = 9;
+
+/// A document of a block store that is at least this large, and at least half of its block,
+/// is read from the store again when it is laid out. That decompresses its block, so at most
+/// twice the document. The other documents are buffered.
+const MIN_REREAD_DOC: usize = 16 << 10;
+
+/// Stands in for the store of a document that is buffered.
+const BUFFERED: u32 = u32::MAX;
 
 fn compressor(
     level: Option<i32>,
@@ -85,6 +93,158 @@ fn renumbered<'a>(
         let live_before = live_before.as_ref().map_or(doc, |live| live[doc as usize]);
         Ok((first_id + live_before, bytes))
     })
+}
+
+/// Documents by their index in arrival order, in the order they are laid out: by sort key,
+/// then by id. `sort_key_ends` is empty when documents are not sorted by any field.
+fn layout_order(
+    num_docs: usize,
+    id: impl Fn(u32) -> DocId,
+    sort_keys: &[u8],
+    sort_key_ends: &[u64],
+) -> Vec<u32> {
+    let key = |doc: u32| {
+        if sort_key_ends.is_empty() {
+            return &sort_keys[..0];
+        }
+        let doc = doc as usize;
+        let start = if doc == 0 { 0 } else { sort_key_ends[doc - 1] };
+        &sort_keys[start as usize..sort_key_ends[doc] as usize]
+    };
+    let mut order: Vec<u32> = (0..num_docs as u32).collect();
+    order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)).then(id(a).cmp(&id(b))));
+    order
+}
+
+/// A document that waits to be laid out.
+struct Waiting {
+    id: DocId,
+    /// The store to read the document from, or [`BUFFERED`].
+    store: u32,
+    /// The document's id in that store, or where it starts in the buffer.
+    at: u64,
+    len: u32,
+}
+
+/// The documents of stores that do not keep them in the order the writer lays them out.
+/// Sorting takes every sort key, so each store is read front to back once. Small documents
+/// are buffered on the way. Large ones are read from their store a second time, in layout
+/// order, which keeps most of the bytes of a store of large documents out of the buffer.
+struct Unsorted<'a> {
+    cluster_fields: &'a [u32],
+    stores: Vec<&'a StoreReader>,
+    buffer: SpillBuffer,
+    docs: Vec<Waiting>,
+    sort_keys: Vec<u8>,
+    sort_key_ends: Vec<u64>,
+    found: Vec<usize>,
+}
+
+impl<'a> Unsorted<'a> {
+    fn new(cluster_fields: &'a [u32], spill_limit: usize) -> Self {
+        Unsorted {
+            cluster_fields,
+            stores: Vec::new(),
+            buffer: SpillBuffer::new(spill_limit),
+            docs: Vec::new(),
+            sort_keys: Vec::new(),
+            sort_key_ends: Vec::new(),
+            found: Vec::new(),
+        }
+    }
+
+    /// Takes a document, which is buffered unless `read_again` says which store to read it
+    /// from, and under which id.
+    fn push(&mut self, id: DocId, doc: &[u8], read_again: Option<(u32, DocId)>) -> io::Result<()> {
+        if doc.len() > i32::MAX as usize {
+            return Err(invalid_input(
+                "document too large for the trace_dedup doc store",
+            ));
+        }
+        let (store, at) = match read_again {
+            Some((store, doc)) => (store, u64::from(doc)),
+            None => {
+                let at = self.buffer.len();
+                self.buffer.write(doc)?;
+                (BUFFERED, at)
+            }
+        };
+        self.docs.push(Waiting {
+            id,
+            store,
+            at,
+            len: doc.len() as u32,
+        });
+        if !self.cluster_fields.is_empty() {
+            append_sort_key(
+                doc,
+                self.cluster_fields,
+                &mut self.found,
+                &mut self.sort_keys,
+            );
+            self.sort_key_ends.push(self.sort_keys.len() as u64);
+        }
+        Ok(())
+    }
+
+    /// Takes the live documents of a block store, which get the ids from `first_id` on.
+    /// Returns the id after the last of them.
+    fn add_block_store(
+        &mut self,
+        store: &'a StoreReader,
+        alive_bitset: Option<&AliveBitSet>,
+        first_id: DocId,
+    ) -> crate::Result<DocId> {
+        let index = self.stores.len() as u32;
+        self.stores.push(store);
+        let mut id = first_id;
+        for block in store.iter_blocks() {
+            let (checkpoint, block) = block?;
+            for doc in checkpoint.doc_range.clone() {
+                if alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)) {
+                    let bytes = StoreReader::get_document_bytes_from_block(
+                        block.clone(),
+                        doc,
+                        &checkpoint,
+                    )?;
+                    let read_again =
+                        bytes.len() >= MIN_REREAD_DOC && 2 * bytes.len() >= block.len();
+                    self.push(id, &bytes, read_again.then_some((index, doc)))?;
+                    id += 1;
+                }
+            }
+        }
+        Ok(id)
+    }
+
+    /// The documents with their ids, in the order they are laid out.
+    fn into_sorted(
+        self,
+    ) -> io::Result<impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a> {
+        let order = layout_order(
+            self.docs.len(),
+            |doc| self.docs[doc as usize].id,
+            &self.sort_keys,
+            &self.sort_key_ends,
+        );
+        let Unsorted {
+            stores,
+            buffer,
+            docs,
+            ..
+        } = self;
+        let buffer = OwnedBytes::new(buffer.freeze()?);
+        Ok(order.into_iter().map(move |doc| {
+            let doc = &docs[doc as usize];
+            let bytes = if doc.store == BUFFERED {
+                let start = doc.at as usize;
+                buffer.slice(start..start + doc.len as usize)
+            } else {
+                stores[doc.store as usize].get_document_bytes(doc.at as DocId)?
+            };
+            Ok((doc.id, bytes))
+        }))
+    }
 }
 
 /// Takes documents in the order they are laid out and routes each to the columnar pages or
@@ -161,6 +321,7 @@ pub(crate) struct TraceDedupWriter {
     parameters: ZstdEncoderParameters,
     /// Ids of the fields documents are sorted by, most significant first.
     cluster_fields: Vec<u32>,
+    spill_limit: usize,
     /// Documents that arrived in no particular order, kept until `close` can sort them.
     docs: SpillBuffer,
     /// Where each buffered document starts in `docs`, plus the total length.
@@ -198,6 +359,7 @@ impl TraceDedupWriter {
             level,
             parameters,
             cluster_fields,
+            spill_limit,
             docs: SpillBuffer::new(spill_limit),
             offsets: vec![0],
             sort_keys: Vec::new(),
@@ -279,13 +441,9 @@ impl TraceDedupWriter {
         self.layout.add(doc)
     }
 
-    /// Whether `sources` keep their documents in the order this writer lays them out, so
-    /// that `merge` can write them without buffering.
-    pub fn merges_in_layout_order(&self, sources: &[&TraceDedupReader]) -> bool {
+    /// Whether the writer has been given no document yet.
+    pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
-            && sources
-                .iter()
-                .all(|source| source.cluster_fields() == self.cluster_fields)
     }
 
     /// Appends the live documents of `reader`, keeping their order. The documents are
@@ -303,20 +461,48 @@ impl TraceDedupWriter {
     }
 
     /// Appends the live documents of each of `sources`, one source after the other in
-    /// document id order. `merges_in_layout_order` must hold: every source is then read front
-    /// to back, and the documents are merged by sort key and written as they come.
-    pub fn merge(
-        &mut self,
-        sources: &[(&TraceDedupReader, Option<&AliveBitSet>)],
-    ) -> crate::Result<()> {
+    /// document id order, and lays them out. The writer must be empty, and cannot buffer
+    /// documents afterwards.
+    ///
+    /// Stores that sort by this writer's fields are read front to back. The documents of the
+    /// other stores are sorted first, see [`Unsorted`]. All of them are then merged by sort
+    /// key and written as they come.
+    pub fn merge(&mut self, sources: &[(&StoreReader, Option<&AliveBitSet>)]) -> crate::Result<()> {
+        let cluster_fields = self.cluster_fields.clone();
         let mut first_id = self.num_docs();
-        let mut streams = Vec::with_capacity(sources.len());
-        for &(reader, alive_bitset) in sources {
-            streams.push(renumbered(reader, alive_bitset, first_id));
+        let mut streams: Vec<Box<dyn Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + '_>> =
+            Vec::with_capacity(sources.len() + 1);
+        let mut unsorted = Unsorted::new(&cluster_fields, self.spill_limit);
+        for &(store, alive_bitset) in sources {
+            let Some(reader) = store.trace_dedup() else {
+                first_id = unsorted.add_block_store(store, alive_bitset, first_id)?;
+                continue;
+            };
+            let documents = renumbered(reader, alive_bitset, first_id);
             first_id +=
                 alive_bitset.map_or(reader.num_docs(), |bitset| bitset.num_alive_docs() as DocId);
+            if reader.cluster_fields() == cluster_fields {
+                streams.push(Box::new(documents));
+            } else {
+                for doc in documents {
+                    let (id, bytes) = doc?;
+                    unsorted.push(id, &bytes, None)?;
+                }
+            }
         }
-        let cluster_fields = self.cluster_fields.clone();
+        if streams.is_empty() {
+            // Nothing to merge with: the sorted documents are already in layout order.
+            for doc in unsorted.into_sorted()? {
+                let (id, bytes) = doc?;
+                self.check_fits(&bytes)?;
+                self.ids.push(id);
+                self.layout.add(&bytes)?;
+            }
+            return Ok(());
+        }
+        if !unsorted.docs.is_empty() {
+            streams.push(Box::new(unsorted.into_sorted()?));
+        }
         let mut found = Vec::new();
         // The next document of each source, and those documents by sort key and id.
         let mut next: Vec<Option<OwnedBytes>> = vec![None; streams.len()];
@@ -337,7 +523,7 @@ impl TraceDedupWriter {
             }
             Ok(())
         };
-        for source in 0..sources.len() {
+        for source in 0..next.len() {
             advance(source, Vec::new(), &mut next, &mut heap)?;
         }
         while let Some(Reverse((key, id, source))) = heap.pop() {
@@ -348,33 +534,16 @@ impl TraceDedupWriter {
         Ok(())
     }
 
-    /// Buffered documents, by arrival, in the order they are laid out: by sort key, then by
-    /// id.
-    fn layout_order(&self) -> Vec<u32> {
-        let mut order: Vec<u32> = (0..self.num_docs()).collect();
-        let id = |doc: u32| self.ids[doc as usize];
-        if self.cluster_fields.is_empty() {
-            order.sort_unstable_by_key(|&doc| id(doc));
-            return order;
-        }
-        let key = |doc: u32| {
-            let doc = doc as usize;
-            let start = if doc == 0 {
-                0
-            } else {
-                self.sort_key_ends[doc - 1]
-            };
-            &self.sort_keys[start as usize..self.sort_key_ends[doc] as usize]
-        };
-        order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)).then(id(a).cmp(&id(b))));
-        order
-    }
-
     /// Lays out and deduplicates the buffered documents, then writes everything and the
     /// footer.
     pub fn close(mut self) -> io::Result<()> {
         if self.offsets.len() > 1 {
-            let order = self.layout_order();
+            let order = layout_order(
+                self.ids.len(),
+                |doc| self.ids[doc as usize],
+                &self.sort_keys,
+                &self.sort_key_ends,
+            );
             let docs = std::mem::replace(&mut self.docs, SpillBuffer::new(0)).freeze()?;
             for &doc in &order {
                 let doc = doc as usize;

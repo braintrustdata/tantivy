@@ -290,10 +290,20 @@ impl StoreReader {
         Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
     }
 
+    /// The decompressed blocks of a block store, front to back, each with its checkpoint.
+    pub(crate) fn iter_blocks(
+        &self,
+    ) -> impl Iterator<Item = io::Result<(Checkpoint, OwnedBytes)>> + '_ {
+        self.block_checkpoints().map(move |checkpoint| {
+            let block = self.read_block(&checkpoint)?;
+            Ok((checkpoint, block))
+        })
+    }
+
     /// Advanced API.
     ///
     /// In most cases use [`get_document_bytes`](Self::get_document_bytes).
-    fn get_document_bytes_from_block(
+    pub(crate) fn get_document_bytes_from_block(
         block: OwnedBytes,
         doc_id: DocId,
         checkpoint: &Checkpoint,

@@ -71,6 +71,9 @@ pub(super) enum Frozen {
     Mapped(memmap2::Mmap),
 }
 
+// Neither a vector's buffer nor a mapping moves when the value that owns it does.
+unsafe impl common::StableDeref for Frozen {}
+
 impl Deref for Frozen {
     type Target = [u8];
 

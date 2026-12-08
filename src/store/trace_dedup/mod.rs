@@ -24,11 +24,13 @@
 //! [`DIRECTORY_BLOCK_DOCS`] documents each), a metadata block, and the regular doc store
 //! footer whose offset points at the metadata block.
 //!
-//! Documents that arrive in no particular order are buffered, in memory and then in a temporary
-//! file, and sorted when the writer is closed. Merges always rewrite, but do not buffer: stores
-//! that sort by the same fields are read front to back, merged by sort key, and deduplicated as
-//! their documents come. Earlier documents are matched against through the log, so the log is
-//! all a merge keeps.
+//! Documents that arrive one by one in no particular order are buffered, in memory and then in
+//! a temporary file, and sorted when the writer is closed. Merges always rewrite. Stores that
+//! sort by the same fields are read front to back, merged by sort key, and deduplicated as
+//! their documents come, without buffering. Other stores, such as block stores, are read once
+//! for the sort keys, which buffers their small documents, and their large documents are read a
+//! second time in layout order. Earlier documents are matched against through the log, so the
+//! log and those small documents are all a merge keeps.
 
 mod columnar;
 mod doc_layout;
