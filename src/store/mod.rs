@@ -239,6 +239,56 @@ pub mod tests {
     }
 
     #[cfg(feature = "zstd-compression")]
+    // A dedicated compressor must write blocks that a default reader can decode.
+    #[test]
+    fn test_store_zstd_with_encoder_overrides() -> crate::Result<()> {
+        let directory = RamDirectory::create();
+        let path = Path::new("store");
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", STORED);
+        let schema = schema.build();
+        let mut doc = TantivyDocument::default();
+        doc.add_text(field, LOREM);
+        let mut writer = StoreWriter::new_with_zstd_parameters(
+            directory.open_write(path)?,
+            Compressor::Zstd(ZstdCompressor::default()),
+            BLOCK_SIZE,
+            true,
+            None,
+            &super::ZstdEncoderParameters {
+                strategy: Some(super::ZstdStrategy::Greedy),
+                hash_log: Some(15),
+                ..Default::default()
+            },
+        )?;
+        writer.store(&doc, &schema)?;
+        writer.close()?;
+        let reader = StoreReader::open(directory.open_read(path)?, 0, None)?;
+        assert_eq!(reader.get::<TantivyDocument>(0)?, doc);
+        Ok(())
+    }
+
+    #[cfg(feature = "zstd-compression")]
+    // Invalid overrides must fail during construction, not on the writer thread.
+    #[test]
+    fn test_store_zstd_rejects_invalid_encoder_override() -> crate::Result<()> {
+        let directory = RamDirectory::create();
+        let writer = StoreWriter::new_with_zstd_parameters(
+            directory.open_write(Path::new("store"))?,
+            Compressor::Zstd(ZstdCompressor::default()),
+            BLOCK_SIZE,
+            true,
+            None,
+            &super::ZstdEncoderParameters {
+                hash_log: Some(100),
+                ..Default::default()
+            },
+        );
+        assert!(writer.is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "zstd-compression")]
     #[test]
     fn test_store_zstd_with_dictionary() -> crate::Result<()> {
         let dictionary: Arc<[u8]> = LOREM.as_bytes().to_vec().into();
