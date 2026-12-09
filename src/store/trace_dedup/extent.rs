@@ -31,10 +31,7 @@ const MAX_PENDING_LITERAL: usize = 8192;
 /// more, and each one costs a lookup that misses the cache once the index is large.
 const SAMPLE_BITS: RangeInclusive<u32> = 7..=10;
 
-/// The anchors are thinned to half whenever there are more than this many, until they are at
-/// their sparsest. Only content that is stored adds anchors, so a segment that repeats itself
-/// keeps the densest sampling, and one that does not keeps its index near 150 MB until it
-/// holds several gigabytes of content that appears nowhere else.
+/// Maximum anchor entries, including during a single document.
 const MAX_ANCHORS: usize = if cfg!(test) { 1 << 10 } else { 7 << 20 };
 
 /// The rolling hash shifts left by one per byte, so bit `i` depends on the last `i + 1` bytes.
@@ -149,6 +146,7 @@ pub(super) struct ExtentWriter {
     /// window starts in the concatenation of every document, and the strength is how far
     /// above the lowest of [`SAMPLE_BITS`] the anchor is still sampled.
     anchors: FxHashMap<u64, u64>,
+    oldest_anchor_pos: u64,
     gear: [u64; 256],
     sample_bits: u32,
     recipes: Recipes,
@@ -167,6 +165,7 @@ impl ExtentWriter {
             log: MappedLog::new(dir),
             doc_starts: vec![0],
             anchors: FxHashMap::default(),
+            oldest_anchor_pos: 0,
             gear: gear_table(),
             sample_bits: *SAMPLE_BITS.start(),
             recipes: Recipes::default(),
@@ -198,7 +197,7 @@ impl ExtentWriter {
     /// findable by later documents. A later copy of the same window replaces the earlier one,
     /// so matches lead to the most recently written copy.
     fn index_anchors(&mut self, position: u64, bytes: &[u8]) {
-        let mask = anchor_mask(self.sample_bits);
+        let mut mask = anchor_mask(self.sample_bits);
         let mut hash = 0u64;
         for (i, &byte) in bytes.iter().enumerate() {
             hash = hash
@@ -206,14 +205,32 @@ impl ExtentWriter {
                 .wrapping_add(self.gear[usize::from(byte)]);
             if i + 1 >= WINDOW && hash & mask == 0 {
                 let start = i + 1 - WINDOW;
+                let position = position + start as u64;
+                if position < self.oldest_anchor_pos {
+                    continue;
+                }
+                let fingerprint = hash64(&bytes[start..=i]);
+                if self.anchors.len() == MAX_ANCHORS && !self.anchors.contains_key(&fingerprint) {
+                    while self.anchors.len() == MAX_ANCHORS && self.sample_bits < *SAMPLE_BITS.end()
+                    {
+                        self.resample(self.sample_bits + 1);
+                    }
+                    mask = anchor_mask(self.sample_bits);
+                    if hash & mask != 0 {
+                        continue;
+                    }
+                    if self.anchors.len() == MAX_ANCHORS {
+                        self.evict_old_anchors(position);
+                    }
+                    if position < self.oldest_anchor_pos {
+                        continue;
+                    }
+                }
                 let strength = SAMPLE_BITS
                     .skip(1)
                     .take_while(|&bits| hash & anchor_mask(bits) == 0)
                     .count() as u64;
-                self.anchors.insert(
-                    hash64(&bytes[start..=i]),
-                    (position + start as u64) << 2 | strength,
-                );
+                self.anchors.insert(fingerprint, position << 2 | strength);
             }
         }
     }
@@ -223,6 +240,34 @@ impl ExtentWriter {
         self.sample_bits = sample_bits;
         let strength = u64::from(sample_bits - SAMPLE_BITS.start());
         self.anchors.retain(|_, anchor| *anchor & 3 >= strength);
+    }
+
+    /// Evicts an age range large enough to free at least half the table. Counting by
+    /// position keeps the eviction batched even when anchor density is highly skewed.
+    fn evict_old_anchors(&mut self, position: u64) {
+        const BUCKETS: usize = 64;
+        let newest = self
+            .anchors
+            .values()
+            .map(|&anchor| anchor >> 2)
+            .max()
+            .unwrap_or(position);
+        let width = (newest - self.oldest_anchor_pos) / BUCKETS as u64 + 1;
+        let mut buckets = [0usize; BUCKETS];
+        for &anchor in self.anchors.values() {
+            let bucket = ((anchor >> 2) - self.oldest_anchor_pos) / width;
+            buckets[bucket as usize] += 1;
+        }
+        let mut dropped = 0;
+        for (bucket, count) in buckets.into_iter().enumerate() {
+            dropped += count;
+            if dropped >= MAX_ANCHORS / 2 {
+                self.oldest_anchor_pos += (bucket as u64 + 1) * width;
+                break;
+            }
+        }
+        self.anchors
+            .retain(|_, anchor| *anchor >> 2 >= self.oldest_anchor_pos);
     }
 
     /// The extents of an earlier document, `source`, and the index of the first one.
@@ -362,7 +407,7 @@ impl ExtentWriter {
     fn find_matches(&mut self, doc: &[u8]) {
         let id = self.recipes.len() - 1;
         let base = self.doc_starts[id];
-        let mask = anchor_mask(self.sample_bits);
+        let mut mask = anchor_mask(self.sample_bits);
         let n = doc.len();
         self.items.clear();
         // Everything before `cursor` has been turned into an item.
@@ -401,6 +446,7 @@ impl ExtentWriter {
                         let start = window - back;
                         if start > cursor {
                             self.index_anchors(base + cursor as u64, &doc[cursor..start]);
+                            mask = anchor_mask(self.sample_bits);
                             self.items.push(Item::Literal {
                                 at: cursor,
                                 len: start - cursor,
@@ -422,6 +468,7 @@ impl ExtentWriter {
             }
             if window - cursor >= MAX_PENDING_LITERAL {
                 self.index_anchors(base + cursor as u64, &doc[cursor..window]);
+                mask = anchor_mask(self.sample_bits);
                 self.items.push(Item::Literal {
                     at: cursor,
                     len: window - cursor,
@@ -443,9 +490,6 @@ impl ExtentWriter {
     pub fn add(&mut self, doc: &[u8]) -> io::Result<()> {
         let id = self.recipes.len();
         let base = self.doc_starts[id];
-        if self.anchors.len() > MAX_ANCHORS && self.sample_bits < *SAMPLE_BITS.end() {
-            self.resample(self.sample_bits + 1);
-        }
         self.doc_starts.push(base + doc.len() as u64);
         self.recipes.begin();
         self.find_matches(doc);
@@ -559,4 +603,23 @@ pub(super) fn restored_dictionary(
         log.copy_to(offset, len as usize, &mut dictionary);
     }
     dictionary
+}
+
+#[cfg(test)]
+#[test]
+fn anchor_budget_keeps_recent_content_findable() {
+    use rand::{RngCore, SeedableRng};
+
+    let mut writer = ExtentWriter::new(None);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    let mut unique = vec![0; 3 * MAX_ANCHORS * (1 << SAMPLE_BITS.end())];
+    rng.fill_bytes(&mut unique);
+    writer.add(&unique).unwrap();
+    assert_eq!(writer.sample_bits, *SAMPLE_BITS.end());
+    assert!(writer.oldest_anchor_pos > 0);
+    assert!(writer.anchors.len() <= MAX_ANCHORS);
+    let tail = &unique[unique.len() - PAGE_SIZE..];
+    let before = writer.log.len();
+    writer.add(tail).unwrap();
+    assert!(writer.log.len() - before <= MIN_PAGE_USE as u64);
 }
