@@ -629,6 +629,7 @@ impl std::ops::Deref for SegmentRef {
 mod test {
     use super::*;
     use crate::index::Index;
+    use crate::indexer::NoMergePolicy;
     use crate::schema::{SchemaBuilder, Term, STORED, TEXT};
     use crate::IndexWriter;
 
@@ -824,6 +825,7 @@ mod test {
         // Create 8 segments (more than pool size of 4)
         {
             let mut index_writer = index.writer_for_tests()?;
+            index_writer.set_merge_policy(Box::new(NoMergePolicy));
             for seg_num in 0..8 {
                 // Add a few docs to each segment
                 for doc_num in 0..10 {
@@ -878,6 +880,7 @@ mod test {
         // Create 8 segments
         {
             let mut index_writer = index.writer_for_tests()?;
+            index_writer.set_merge_policy(Box::new(NoMergePolicy));
             for seg_num in 0..8 {
                 for doc_num in 0..5 {
                     index_writer.add_document(
