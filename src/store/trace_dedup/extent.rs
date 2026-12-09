@@ -9,6 +9,7 @@
 //! Earlier documents are read back from the log through their extents, so the writer keeps
 //! the log and never the documents.
 
+use std::collections::hash_map::Entry;
 use std::io;
 use std::ops::RangeInclusive;
 
@@ -132,6 +133,8 @@ enum Item {
     },
 }
 
+const MAX_RESTORED_ENTRIES: usize = 1 << 20;
+
 /// Content that was stored again: fingerprint -> (log offset, length, times stored).
 pub(super) type RestoredPieces = FxHashMap<u64, (u64, u32, u32)>;
 
@@ -153,6 +156,7 @@ pub(super) struct ExtentWriter {
     pieces: Vec<(usize, u64, usize)>,
     page_use: FxHashMap<u64, usize>,
     restored: RestoredPieces,
+    restored_saturated: bool,
 }
 
 impl ExtentWriter {
@@ -169,6 +173,7 @@ impl ExtentWriter {
             pieces: Vec::new(),
             page_use: FxHashMap::default(),
             restored: FxHashMap::default(),
+            restored_saturated: false,
         }
     }
 
@@ -302,11 +307,23 @@ impl ExtentWriter {
                     break;
                 }
             }
-            let entry = self
-                .restored
-                .entry(hash64(&bytes[at..at + len]))
-                .or_insert((log_offset + at as u64, len as u32, 0));
-            entry.2 += 1;
+            if self.restored.len() == MAX_RESTORED_ENTRIES && !self.restored_saturated {
+                self.restored.retain(|_, (_, _, count)| *count > 1);
+                if self.restored.len() > MAX_RESTORED_ENTRIES / 2 {
+                    self.restored_saturated = true;
+                }
+            }
+            let can_insert = !self.restored_saturated;
+            match self.restored.entry(hash64(&bytes[at..at + len])) {
+                Entry::Occupied(mut entry) => {
+                    let count = &mut entry.get_mut().2;
+                    *count = count.saturating_add(1);
+                }
+                Entry::Vacant(entry) if can_insert => {
+                    entry.insert((log_offset + at as u64, len as u32, 1));
+                }
+                Entry::Vacant(_) => {}
+            }
             at += len;
         }
     }
