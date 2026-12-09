@@ -15,9 +15,12 @@
 //! column payloads
 //! ```
 
+#[cfg(feature = "mmap")]
 use rustc_hash::FxHashMap;
 
-use super::doc_layout::{cell_width, leaf_kind, Leaf, DELTA8, VAR};
+#[cfg(feature = "mmap")]
+use super::doc_layout::Leaf;
+use super::doc_layout::{cell_width, leaf_kind, DELTA8, VAR};
 use super::{read_vint, write_vint};
 use crate::schema::document::type_codes;
 
@@ -26,6 +29,7 @@ const CONST: u8 = 1;
 const DICT8: u8 = 2;
 const DICT16: u8 = 3;
 
+#[cfg(feature = "mmap")]
 struct Column {
     kind: u8,
     distinct: FxHashMap<Box<[u8]>, u32>,
@@ -36,6 +40,7 @@ struct Column {
     rows: Vec<u32>,
 }
 
+#[cfg(feature = "mmap")]
 impl Column {
     fn value(&self, id: u32) -> &[u8] {
         let (start, len) = self.values[id as usize];
@@ -43,6 +48,7 @@ impl Column {
     }
 }
 
+#[cfg(feature = "mmap")]
 fn put_cell(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
     if kind == VAR {
         write_vint(out, value.len() as u64);
@@ -50,6 +56,7 @@ fn put_cell(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+#[cfg(feature = "mmap")]
 #[derive(Default)]
 pub(super) struct PageBuilder {
     skeleton_ids: FxHashMap<Vec<u8>, u32>,
@@ -63,6 +70,7 @@ pub(super) struct PageBuilder {
     bytes: usize,
 }
 
+#[cfg(feature = "mmap")]
 impl PageBuilder {
     pub fn docs(&self) -> usize {
         self.doc_skeletons.len()

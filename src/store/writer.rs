@@ -33,7 +33,7 @@ enum Sink {
     Blocks(BlockCompressor),
     /// The store is not made of blocks. `current_block` is only the buffer a document is
     /// serialized into before it is handed over.
-    #[cfg(feature = "zstd-compression")]
+    #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
     TraceDedup(super::trace_dedup::TraceDedupWriter),
 }
 
@@ -81,7 +81,8 @@ impl StoreWriter {
     }
 
     /// Creates a writer that knows the schema of the documents it will store.
-    /// [`Compressor::TraceDedup`] needs it to find the fields it sorts documents by.
+    /// [`Compressor::TraceDedup`] requires the `mmap` feature to write and uses the schema
+    /// to find the fields it sorts documents by.
     pub fn new_with_schema(
         writer: WritePtr,
         compressor: Compressor,
@@ -107,7 +108,7 @@ impl StoreWriter {
     /// documents.
     pub fn with_temp_dir(mut self, _dir: &Path) -> Self {
         self.sink = match self.sink {
-            #[cfg(feature = "zstd-compression")]
+            #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
             Sink::TraceDedup(writer) => Sink::TraceDedup(writer.with_temp_dir(_dir)),
             sink => sink,
         };
@@ -124,7 +125,7 @@ impl StoreWriter {
         _schema: Option<&Schema>,
     ) -> io::Result<StoreWriter> {
         let sink = match &compressor {
-            #[cfg(feature = "zstd-compression")]
+            #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
             Compressor::TraceDedup(settings) => {
                 let cluster_fields = match _schema {
                     Some(schema) => settings.cluster_fields(schema)?,
@@ -143,6 +144,13 @@ impl StoreWriter {
                     cluster_fields,
                     parameters.clone(),
                 ))
+            }
+            #[cfg(all(feature = "zstd-compression", not(feature = "mmap")))]
+            Compressor::TraceDedup(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "writing trace_dedup stores requires the mmap feature",
+                ));
             }
             _ => Sink::Blocks(BlockCompressor::new(
                 compressor.clone(),
@@ -170,7 +178,7 @@ impl StoreWriter {
     pub(crate) fn is_trace_dedup(&self) -> bool {
         match &self.sink {
             Sink::Blocks(_) => false,
-            #[cfg(feature = "zstd-compression")]
+            #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
             Sink::TraceDedup(_) => true,
         }
     }
@@ -179,7 +187,7 @@ impl StoreWriter {
     pub fn mem_usage(&self) -> usize {
         let buffered = match &self.sink {
             Sink::Blocks(_) => 0,
-            #[cfg(feature = "zstd-compression")]
+            #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
             Sink::TraceDedup(writer) => writer.mem_usage(),
         };
         buffered
@@ -202,7 +210,7 @@ impl StoreWriter {
     fn send_current_block_to_compressor(&mut self) -> io::Result<()> {
         let block_compressor = match &mut self.sink {
             Sink::Blocks(block_compressor) => block_compressor,
-            #[cfg(feature = "zstd-compression")]
+            #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
             Sink::TraceDedup(_) => return Ok(()),
         };
         // We don't do anything if the current block is empty to begin with.
@@ -232,7 +240,7 @@ impl StoreWriter {
     /// The document id is implicitly the current number
     /// of documents.
     pub fn store<D: Document>(&mut self, document: &D, schema: &Schema) -> io::Result<()> {
-        #[cfg(feature = "zstd-compression")]
+        #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
         if let Sink::TraceDedup(writer) = &mut self.sink {
             self.current_block.clear();
             BinaryDocumentSerializer::new(&mut self.current_block, schema)
@@ -254,7 +262,7 @@ impl StoreWriter {
     /// The document id is implicitly the current number
     /// of documents.
     pub fn store_bytes(&mut self, serialized_document: &[u8]) -> io::Result<()> {
-        #[cfg(feature = "zstd-compression")]
+        #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
         if let Sink::TraceDedup(writer) = &mut self.sink {
             return writer.add(serialized_document);
         }
@@ -292,7 +300,7 @@ impl StoreWriter {
     ) -> crate::Result<()> {
         // Between two trace_dedup stores, documents are handed over in the order the source
         // keeps them, which is much cheaper to read than document id order.
-        #[cfg(feature = "zstd-compression")]
+        #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
         if let (Sink::TraceDedup(writer), Some(reader)) =
             (&mut self.sink, store_reader.trace_dedup())
         {
@@ -322,7 +330,7 @@ impl StoreWriter {
         sources: &[(&StoreReader, Option<&AliveBitSet>)],
         remaps: Option<&[Vec<Option<DocId>>]>,
     ) -> crate::Result<()> {
-        #[cfg(feature = "zstd-compression")]
+        #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
         if let Sink::TraceDedup(writer) = &mut self.sink {
             if writer.is_empty() {
                 return writer.merge(sources, remaps);
@@ -349,7 +357,7 @@ impl StoreWriter {
         self.send_current_block_to_compressor()?;
         match self.sink {
             Sink::Blocks(block_compressor) => block_compressor.close(),
-            #[cfg(feature = "zstd-compression")]
+            #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
             Sink::TraceDedup(writer) => writer.close(),
         }
     }

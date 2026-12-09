@@ -87,6 +87,7 @@ pub(crate) struct Shared {
     page_size: u64,
     directory_block_docs: usize,
     /// Ids of the fields the documents are laid out sorted by.
+    #[cfg(feature = "mmap")]
     cluster_fields: Vec<u32>,
     /// Layout position of each document, or empty if documents are laid out in id order.
     positions: Vec<u32>,
@@ -161,9 +162,12 @@ impl Shared {
         let page_size = read_vint(metadata, &mut pos);
         let _log_len = read_vint(metadata, &mut pos);
         let directory_block_docs = read_vint(metadata, &mut pos) as usize;
-        let cluster_fields = (0..read_vint(metadata, &mut pos))
-            .map(|_| read_vint(metadata, &mut pos) as u32)
-            .collect();
+        let cluster_fields =
+            (0..read_vint(metadata, &mut pos)).map(|_| read_vint(metadata, &mut pos) as u32);
+        #[cfg(feature = "mmap")]
+        let cluster_fields = cluster_fields.collect();
+        #[cfg(not(feature = "mmap"))]
+        cluster_fields.for_each(drop);
         let mut columnar_doc_starts = vec![0u32];
         let columnar_offsets = read_offsets(metadata, &mut pos, 0, |pos| {
             let docs = read_vint(metadata, pos) as u32;
@@ -207,6 +211,7 @@ impl Shared {
             num_docs: num_docs as u32,
             page_size,
             directory_block_docs,
+            #[cfg(feature = "mmap")]
             cluster_fields,
             positions,
             columnar,
@@ -627,17 +632,20 @@ impl TraceDedupReader {
         }
     }
 
+    #[cfg(feature = "mmap")]
     pub fn num_docs(&self) -> u32 {
         self.shared.num_docs
     }
 
     /// Ids of the fields the documents are laid out sorted by, then by document id.
+    #[cfg(feature = "mmap")]
     pub fn cluster_fields(&self) -> &[u32] {
         &self.shared.cluster_fields
     }
 
     /// Every live document with its id, in the order documents are laid out. Pages are then
     /// read front to back, so this is the cheapest way to read a whole store.
+    #[cfg(feature = "mmap")]
     pub fn iter_in_layout_order<'a>(
         &'a self,
         is_live: impl Fn(DocId) -> bool + 'a,

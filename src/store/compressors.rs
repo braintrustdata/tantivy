@@ -539,6 +539,7 @@ impl TraceDedupCompressor {
     }
 
     /// Resolves `cluster_by` to the ids documents carry for those fields.
+    #[cfg(feature = "mmap")]
     pub(crate) fn cluster_fields(&self, schema: &crate::schema::Schema) -> io::Result<Vec<u32>> {
         self.cluster_by
             .iter()

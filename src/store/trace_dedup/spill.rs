@@ -84,25 +84,18 @@ pub(super) fn read_exact_at(
 const CHUNK: usize = if cfg!(test) { 64 << 10 } else { 16 << 20 };
 
 pub(super) struct MappedLog {
-    #[cfg(feature = "mmap")]
     chunks: Vec<memmap2::MmapMut>,
-    #[cfg(not(feature = "mmap"))]
-    chunks: Vec<Vec<u8>>,
     len: u64,
-    #[cfg(feature = "mmap")]
     dir: Option<Arc<Path>>,
-    #[cfg(feature = "mmap")]
     file: Option<std::fs::File>,
 }
 
 impl MappedLog {
-    pub fn new(_dir: Option<Arc<Path>>) -> Self {
+    pub fn new(dir: Option<Arc<Path>>) -> Self {
         Self {
             chunks: Vec::new(),
             len: 0,
-            #[cfg(feature = "mmap")]
-            dir: _dir,
-            #[cfg(feature = "mmap")]
+            dir,
             file: None,
         }
     }
@@ -111,7 +104,6 @@ impl MappedLog {
         self.len
     }
 
-    #[cfg(feature = "mmap")]
     fn extend(&mut self) -> io::Result<()> {
         let file = match &self.file {
             Some(file) => file,
@@ -135,17 +127,11 @@ impl MappedLog {
         while !bytes.is_empty() {
             let filled = (self.len % CHUNK as u64) as usize;
             if filled == 0 {
-                #[cfg(feature = "mmap")]
                 self.extend()?;
-                #[cfg(not(feature = "mmap"))]
-                self.chunks.push(Vec::new());
             }
             let take = bytes.len().min(CHUNK - filled);
             let chunk = self.chunks.last_mut().unwrap();
-            #[cfg(feature = "mmap")]
             chunk[filled..filled + take].copy_from_slice(&bytes[..take]);
-            #[cfg(not(feature = "mmap"))]
-            chunk.extend_from_slice(&bytes[..take]);
             self.len += take as u64;
             bytes = &bytes[take..];
         }

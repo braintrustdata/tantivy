@@ -12,7 +12,7 @@
 //!   Bytes that already appeared in an earlier document are referenced, the rest is appended.
 //!   Extents always point at log bytes, never at another document, so a read is one hop. The log is
 //!   cut into pages that are compressed independently.
-//! - A document may only reference a page it uses at least [`MIN_PAGE_USE`] bytes of. Content that
+//! - A document may only reference a page it uses at least `MIN_PAGE_USE` bytes of. Content that
 //!   would pull in a barely used page is stored again next to the document, which bounds how many
 //!   pages a read touches. The most often re-stored content becomes the dictionary the log pages
 //!   are compressed with.
@@ -21,55 +21,68 @@
 //!   field path.
 //!
 //! File layout, in order: columnar pages, log pages, directory blocks (the extents of
-//! [`DIRECTORY_BLOCK_DOCS`] documents each), a metadata block, and the regular doc store
+//! `DIRECTORY_BLOCK_DOCS` documents each), a metadata block, and the regular doc store
 //! footer whose offset points at the metadata block.
 //!
-//! Documents that arrive one by one in no particular order are buffered, in memory and then in
-//! a temporary file, and sorted when the writer is closed. Merges always rewrite. Stores that
-//! sort by the same fields are read front to back, merged by sort key, and deduplicated as
-//! their documents come, without buffering. Other stores, such as block stores, are read once
-//! for the sort keys, which buffers their small documents, and their large documents are read a
-//! second time in layout order. Earlier documents are matched against through the log, so the
-//! log and those small documents are all a merge keeps.
+//! Writing this format requires the `mmap` feature. Documents that arrive in no particular
+//! order are buffered in a temporary file and sorted when the writer is closed. Merges always
+//! rewrite. Stores that sort by the same fields are read front to back, merged by sort key, and
+//! deduplicated as their documents come, without buffering. Other stores, such as block stores, are
+//! read once for the sort keys, which buffers their small documents, and their large documents are
+//! read a second time in layout order. Earlier documents are matched against through the log, so
+//! the log and those small documents are all a merge keeps.
 
 mod columnar;
 mod doc_layout;
+#[cfg(feature = "mmap")]
 mod extent;
 mod reader;
+#[cfg(feature = "mmap")]
 mod spill;
+#[cfg(feature = "mmap")]
 mod writer;
 
 pub(crate) use self::reader::{Shared, TraceDedupReader};
 pub use self::reader::{TraceDedupExtents, TraceDedupLayout, TraceDedupLocation, TraceDedupPart};
+#[cfg(feature = "mmap")]
 pub(crate) use self::writer::TraceDedupWriter;
 
 /// Uncompressed size of a log page, and the target size of a columnar page.
+#[cfg(feature = "mmap")]
 const PAGE_SIZE: usize = 64 << 10;
 
 /// Documents per directory block.
+#[cfg(feature = "mmap")]
 const DIRECTORY_BLOCK_DOCS: usize = 32;
 
 /// Bytes a document must use from a log page before it may reference it.
+#[cfg(feature = "mmap")]
 const MIN_PAGE_USE: usize = 4096;
 
 /// Shortest repeated run worth a reference.
+#[cfg(feature = "mmap")]
 const MIN_MATCH: usize = 256;
 
 /// Documents at least this large always go to the extent log.
+#[cfg(feature = "mmap")]
 const SMALL_DOC: usize = 8192;
 
 /// Documents with a value longer than this go to the extent log, where a later document that
 /// repeats the value can reference it.
+#[cfg(feature = "mmap")]
 const MAX_COLUMNAR_VALUE: u32 = 1024;
 
 /// A columnar page is closed once the documents in it add up to this many bytes, however
 /// small it is. Reading one document decodes the documents before it in its page.
+#[cfg(feature = "mmap")]
 const MAX_COLUMNAR_PAGE_DOCS_BYTES: usize = 16 * PAGE_SIZE;
 
 /// Upper bound for each of the two dictionaries.
+#[cfg(feature = "mmap")]
 const MAX_DICTIONARY: usize = 1 << 20;
 
 /// Higher levels make the directory under 3% smaller and take many times longer.
+#[cfg(feature = "mmap")]
 const DIRECTORY_COMPRESSION_LEVEL: i32 = 3;
 
 const FORMAT_VERSION: u8 = 1;
@@ -100,6 +113,7 @@ fn read_vint(bytes: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
+#[cfg(feature = "mmap")]
 fn zigzag(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
@@ -110,6 +124,7 @@ fn unzigzag(value: u64) -> i64 {
 
 /// 64-bit hash for fingerprints and column keys. Every use either verifies the bytes behind a
 /// hit or tolerates a collision, so this only needs to spread well.
+#[cfg(feature = "mmap")]
 fn hash64(bytes: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut hash = (bytes.len() as u64).wrapping_mul(K);
@@ -130,6 +145,7 @@ fn hash64(bytes: &[u8]) -> u64 {
 }
 
 /// Per-byte values for the rolling hashes that pick anchors and chunk boundaries.
+#[cfg(feature = "mmap")]
 fn gear_table() -> [u64; 256] {
     let mut table = [0u64; 256];
     let mut state = 0x243F_6A88_85A3_08D3u64;
@@ -143,5 +159,5 @@ fn gear_table() -> [u64; 256] {
     table
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mmap"))]
 mod tests;

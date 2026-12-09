@@ -208,7 +208,7 @@ impl StoreReader {
         self.dictionary_used
     }
 
-    #[cfg(feature = "zstd-compression")]
+    #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
     pub(crate) fn trace_dedup(&self) -> Option<&super::trace_dedup::TraceDedupReader> {
         self.trace_dedup.as_ref()
     }
@@ -291,6 +291,7 @@ impl StoreReader {
     }
 
     /// The decompressed blocks of a block store, front to back, each with its checkpoint.
+    #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
     pub(crate) fn iter_blocks(
         &self,
     ) -> impl Iterator<Item = io::Result<(Checkpoint, OwnedBytes)>> + '_ {

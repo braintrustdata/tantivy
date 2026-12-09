@@ -3,9 +3,11 @@
 //! Everything here is bounds-checked and returns `None` on anything it does not understand.
 //! Callers treat that as "not a document I can take apart" and keep the bytes whole.
 
+#[cfg(feature = "mmap")]
 use super::hash64;
 use crate::schema::document::type_codes;
 
+#[cfg(feature = "mmap")]
 const MAX_DEPTH: usize = 64;
 
 /// Variable-length value: text, facet or bytes.
@@ -40,6 +42,7 @@ pub(super) fn cell_width(kind: u8) -> usize {
     }
 }
 
+#[cfg(feature = "mmap")]
 fn checked_vint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let mut result = 0u64;
     let mut shift = 0u32;
@@ -57,6 +60,7 @@ fn checked_vint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
+#[cfg(feature = "mmap")]
 fn advance(bytes: &[u8], pos: &mut usize, len: usize) -> Option<()> {
     let end = pos.checked_add(len)?;
     if end > bytes.len() {
@@ -66,6 +70,7 @@ fn advance(bytes: &[u8], pos: &mut usize, len: usize) -> Option<()> {
     Some(())
 }
 
+#[cfg(feature = "mmap")]
 fn skip_value(doc: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
     let code = *doc.get(*pos)?;
     *pos += 1;
@@ -95,6 +100,7 @@ fn skip_value(doc: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
 /// Appends an order-preserving encoding of the document's `fields` values to `key`, so that
 /// comparing keys bytewise sorts documents by those fields, most significant first. A field
 /// that is missing, repeated or not a plain value sorts before every present value.
+#[cfg(feature = "mmap")]
 pub(super) fn append_sort_key(
     doc: &[u8],
     fields: &[u32],
@@ -162,6 +168,7 @@ pub(super) fn append_sort_key(
 }
 
 /// One value of a document: the column it belongs to, and where it sits in the document.
+#[cfg(feature = "mmap")]
 pub(super) struct Leaf {
     pub column: u64,
     pub kind: u8,
@@ -169,12 +176,14 @@ pub(super) struct Leaf {
     pub len: u32,
 }
 
+#[cfg(feature = "mmap")]
 fn mix(path: u64, part: u64) -> u64 {
     (path ^ part)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .rotate_left(29)
 }
 
+#[cfg(feature = "mmap")]
 fn copy_vint(doc: &[u8], pos: &mut usize, skeleton: &mut Vec<u8>) -> Option<u64> {
     let start = *pos;
     let value = checked_vint(doc, pos)?;
@@ -182,6 +191,7 @@ fn copy_vint(doc: &[u8], pos: &mut usize, skeleton: &mut Vec<u8>) -> Option<u64>
     Some(value)
 }
 
+#[cfg(feature = "mmap")]
 fn split_value(
     doc: &[u8],
     pos: &mut usize,
@@ -251,6 +261,7 @@ fn split_value(
 /// Splits a document into its skeleton (everything except the values: field ids, type codes,
 /// container lengths and object keys) and its values in document order. The document is the
 /// skeleton with each value put back after its type code, see `columnar::PageCursor`.
+#[cfg(feature = "mmap")]
 pub(super) fn split_doc(doc: &[u8], skeleton: &mut Vec<u8>, leaves: &mut Vec<Leaf>) -> Option<()> {
     skeleton.clear();
     leaves.clear();
