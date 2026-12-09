@@ -153,3 +153,8 @@ harness = false
 [[bench]]
 name = "merge-scratch"
 harness = false
+
+[[bench]]
+name = "zstd-decoder-pool"
+harness = false
+required-features = ["zstd-compression"]
