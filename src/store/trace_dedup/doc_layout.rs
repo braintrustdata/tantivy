@@ -97,7 +97,10 @@ fn skip_value(doc: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
     }
 }
 
-/// Appends an order-preserving encoding of the document's `fields` values to `key`, so that
+#[cfg(feature = "mmap")]
+const MAX_SORT_KEY_FIELD_BYTES: usize = 256;
+
+/// Appends the bounded sort-key encoding of the document's `fields` values to `key`, so that
 /// comparing keys bytewise sorts documents by those fields, most significant first. A field
 /// that is missing, repeated or not a plain value sorts before every present value.
 #[cfg(feature = "mmap")]
@@ -141,6 +144,7 @@ pub(super) fn append_sort_key(
             | type_codes::BYTES_CODE => {
                 let mut pos = body;
                 let len = checked_vint(doc, &mut pos).unwrap_or(0) as usize;
+                let len = len.min(MAX_SORT_KEY_FIELD_BYTES);
                 key.push(1);
                 // A zero byte is escaped so that a value sorts before any longer value it
                 // prefixes, whatever follows it in the key.
@@ -287,4 +291,28 @@ pub(super) fn split_doc(doc: &[u8], skeleton: &mut Vec<u8>, leaves: &mut Vec<Lea
         )?;
     }
     (pos == doc.len()).then_some(())
+}
+
+#[cfg(all(test, feature = "mmap"))]
+#[test]
+fn sort_key_caps_source_bytes() {
+    use super::write_vint;
+
+    let doc = |tail| {
+        let mut doc = Vec::new();
+        write_vint(&mut doc, 1);
+        doc.extend_from_slice(&0u32.to_le_bytes());
+        doc.push(type_codes::BYTES_CODE);
+        write_vint(&mut doc, 1025);
+        doc.resize(doc.len() + 1024, 0);
+        doc.push(tail);
+        doc
+    };
+    let mut found = Vec::new();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    append_sort_key(&doc(1), &[0], &mut found, &mut left);
+    append_sort_key(&doc(2), &[0], &mut found, &mut right);
+    assert_eq!(left.len(), 2 * MAX_SORT_KEY_FIELD_BYTES + 3);
+    assert_eq!(left, right);
 }

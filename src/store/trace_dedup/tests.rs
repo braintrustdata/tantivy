@@ -368,6 +368,16 @@ fn merging_stores_matches_writing_their_documents_together() {
     let schema = schema();
     let mut docs = growing_traces(&schema, 6, 20);
     docs.extend(small_spans(&schema, 2000));
+    for (id, suffix) in [(0, 'z'), (800, 'q'), (1600, 'a')] {
+        docs[id] = serialize(
+            &schema,
+            serde_json::json!({
+                "id": id,
+                "trace": format!("{}{suffix}", "x".repeat(1024)),
+                "created": 0,
+            }),
+        );
+    }
     let directory = RamDirectory::create();
     let mut writer = merge_target(&directory, &schema);
     let mut sources = Vec::new();
