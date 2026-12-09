@@ -603,7 +603,8 @@ impl TraceDedupWriter {
         }
         drop(ids);
         let mut buffer = Vec::new();
-        let frame_compressor = |level, dictionary: &[u8]| compressor(level, dictionary, &parameters);
+        let frame_compressor =
+            |level, dictionary: &[u8]| compressor(level, dictionary, &parameters);
 
         let columnar_pages = columnar_pages.freeze()?;
         let mut page_starts = Vec::with_capacity(columnar_sizes.len());
@@ -659,8 +660,7 @@ impl TraceDedupWriter {
 
         // Directory: the extents of each large document, in layout order. Offsets are stored
         // relative to the end of the previous extent, which is zero for most of them.
-        let mut directory_compressor =
-            frame_compressor(Some(DIRECTORY_COMPRESSION_LEVEL), &[])?;
+        let mut directory_compressor = frame_compressor(Some(DIRECTORY_COMPRESSION_LEVEL), &[])?;
         let mut directory_lens = Vec::with_capacity(recipes.len() / DIRECTORY_BLOCK_DOCS + 1);
         let (mut block, mut recipe) = (Vec::new(), Vec::new());
         for first in (0..recipes.len()).step_by(DIRECTORY_BLOCK_DOCS) {
@@ -732,8 +732,7 @@ impl TraceDedupWriter {
         metadata.extend_from_slice(&log_dictionary);
 
         let metadata_offset = out.written_bytes();
-        let mut metadata_compressor =
-            frame_compressor(Some(METADATA_COMPRESSION_LEVEL), &[])?;
+        let mut metadata_compressor = frame_compressor(Some(METADATA_COMPRESSION_LEVEL), &[])?;
         write_block(&mut out, &metadata, &mut metadata_compressor, &mut buffer)?;
         DocStoreFooter::new(metadata_offset, Decompressor::TraceDedup, false)
             .serialize(&mut out)?;
