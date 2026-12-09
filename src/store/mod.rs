@@ -40,7 +40,7 @@ mod index;
 mod reader;
 mod writer;
 pub(crate) use self::compressors::resolve_segment_dictionary;
-pub use self::compressors::{Compressor, ZstdCompressor, ZstdDictionary};
+pub use self::compressors::{Compressor, TraceDedupCompressor, ZstdCompressor, ZstdDictionary};
 pub(crate) use self::decompressors::DecompressionContext;
 pub use self::decompressors::Decompressor;
 #[cfg(all(feature = "zstd-compression", test))]
@@ -49,6 +49,12 @@ pub(crate) use self::reader::DOCSTORE_CACHE_CAPACITY;
 pub use self::reader::{CacheStats, StoreReader};
 pub use self::writer::StoreWriter;
 mod store_compressor;
+#[cfg(feature = "zstd-compression")]
+mod trace_dedup;
+#[cfg(feature = "zstd-compression")]
+pub use self::trace_dedup::{
+    TraceDedupExtents, TraceDedupLayout, TraceDedupLocation, TraceDedupPart,
+};
 
 /// Doc store version in footer to handle format changes.
 pub(crate) const DOC_STORE_VERSION: u32 = 1;

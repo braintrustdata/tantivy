@@ -33,17 +33,21 @@ pub struct StoreReader {
     skip_index: Arc<SkipIndex>,
     space_usage: StoreSpaceUsage,
     cache: BlockCache,
+    /// Set for a store written by [`Compressor::TraceDedup`](super::Compressor::TraceDedup),
+    /// which has no blocks and no skip index. `cache` then holds its pages.
+    #[cfg(feature = "zstd-compression")]
+    trace_dedup: Option<super::trace_dedup::TraceDedupReader>,
 }
 
 /// The cache for decompressed blocks.
-struct BlockCache {
+pub(super) struct BlockCache {
     cache: Option<Mutex<LruCache<usize, Block>>>,
     cache_hits: AtomicUsize,
     cache_misses: AtomicUsize,
 }
 
 impl BlockCache {
-    fn get_from_cache(&self, pos: usize) -> Option<Block> {
+    pub(super) fn get_from_cache(&self, pos: usize) -> Option<Block> {
         if let Some(block) = self
             .cache
             .as_ref()
@@ -56,7 +60,7 @@ impl BlockCache {
         None
     }
 
-    fn put_into_cache(&self, pos: usize, data: Block) {
+    pub(super) fn put_into_cache(&self, pos: usize, data: Block) {
         if let Some(cache) = self.cache.as_ref() {
             cache.lock().unwrap().put(pos, data);
         }
@@ -145,10 +149,25 @@ impl StoreReader {
         // therefore fails loudly there, without needing to read/hash a (potentially
         // multi-megabyte) dictionary on every store open just to pre-check it.
         let (data_file, offset_index_file) = data_and_offset.split(footer.offset as usize);
-        let index_data = offset_index_file.read_bytes()?;
         let space_usage =
             StoreSpaceUsage::new(data_file.num_bytes(), offset_index_file.num_bytes());
-        let skip_index = SkipIndex::open(index_data);
+        #[cfg(feature = "zstd-compression")]
+        let trace_dedup = if footer.decompressor == Decompressor::TraceDedup {
+            Some(super::trace_dedup::TraceDedupReader::open(
+                data_file.clone(),
+                &offset_index_file,
+                &decompression_context,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(feature = "zstd-compression")]
+        let skip_index = match &trace_dedup {
+            Some(_) => SkipIndex::default(),
+            None => SkipIndex::open(offset_index_file.read_bytes()?),
+        };
+        #[cfg(not(feature = "zstd-compression"))]
+        let skip_index = SkipIndex::open(offset_index_file.read_bytes()?);
         Ok(StoreReader {
             decompressor: footer.decompressor,
             dictionary_used: footer.dictionary_used(),
@@ -162,7 +181,18 @@ impl StoreReader {
             },
             skip_index: Arc::new(skip_index),
             space_usage,
+            #[cfg(feature = "zstd-compression")]
+            trace_dedup,
         })
+    }
+
+    /// Whether this store has no blocks, and so cannot be stacked: see
+    /// [`Compressor::TraceDedup`](super::Compressor::TraceDedup).
+    pub(crate) fn is_trace_dedup(&self) -> bool {
+        #[cfg(feature = "zstd-compression")]
+        return self.trace_dedup.is_some();
+        #[cfg(not(feature = "zstd-compression"))]
+        false
     }
 
     pub(crate) fn block_checkpoints(&self) -> impl Iterator<Item = Checkpoint> + '_ {
@@ -176,6 +206,11 @@ impl StoreReader {
     /// Whether this segment's blocks were compressed against a dictionary at write time.
     pub(crate) fn dictionary_used(&self) -> bool {
         self.dictionary_used
+    }
+
+    #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
+    pub(crate) fn trace_dedup(&self) -> Option<&super::trace_dedup::TraceDedupReader> {
+        self.trace_dedup.as_ref()
     }
 
     /// Returns the cache hit and miss statistics of the store reader.
@@ -246,15 +281,30 @@ impl StoreReader {
     /// so accessing docs from the same compressed block should be faster.
     /// For that reason a store reader should be kept and reused.
     pub fn get_document_bytes(&self, doc_id: DocId) -> crate::Result<OwnedBytes> {
+        #[cfg(feature = "zstd-compression")]
+        if let Some(trace_dedup) = &self.trace_dedup {
+            return trace_dedup.get(doc_id, &self.cache);
+        }
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block(&checkpoint)?;
         Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
     }
 
+    /// The decompressed blocks of a block store, front to back, each with its checkpoint.
+    #[cfg(all(feature = "zstd-compression", feature = "mmap"))]
+    pub(crate) fn iter_blocks(
+        &self,
+    ) -> impl Iterator<Item = io::Result<(Checkpoint, OwnedBytes)>> + '_ {
+        self.block_checkpoints().map(move |checkpoint| {
+            let block = self.read_block(&checkpoint)?;
+            Ok((checkpoint, block))
+        })
+    }
+
     /// Advanced API.
     ///
     /// In most cases use [`get_document_bytes`](Self::get_document_bytes).
-    fn get_document_bytes_from_block(
+    pub(crate) fn get_document_bytes_from_block(
         block: OwnedBytes,
         doc_id: DocId,
         checkpoint: &Checkpoint,
@@ -284,7 +334,21 @@ impl StoreReader {
     /// Iterator over all raw Documents in their order as they are stored in the doc store.
     /// Use this, if you want to extract all Documents from the doc store.
     /// The `alive_bitset` has to be forwarded from the `SegmentReader` or the results may be wrong.
-    pub(crate) fn iter_raw<'a: 'b, 'b>(
+    pub fn iter_raw<'a: 'b, 'b>(
+        &'b self,
+        alive_bitset: Option<&'a AliveBitSet>,
+    ) -> impl Iterator<Item = crate::Result<OwnedBytes>> + 'b {
+        #[cfg(feature = "zstd-compression")]
+        if let Some(trace_dedup) = &self.trace_dedup {
+            return itertools::Either::Left(trace_dedup.iter_raw(alive_bitset));
+        }
+        #[cfg(feature = "zstd-compression")]
+        return itertools::Either::Right(self.iter_raw_blocks(alive_bitset));
+        #[cfg(not(feature = "zstd-compression"))]
+        self.iter_raw_blocks(alive_bitset)
+    }
+
+    fn iter_raw_blocks<'a: 'b, 'b>(
         &'b self,
         alive_bitset: Option<&'a AliveBitSet>,
     ) -> impl Iterator<Item = crate::Result<OwnedBytes>> + 'b {
@@ -401,6 +465,10 @@ impl StoreReader {
 
     /// Reads raw bytes of a given document asynchronously.
     pub async fn get_document_bytes_async(&self, doc_id: DocId) -> crate::Result<OwnedBytes> {
+        #[cfg(feature = "zstd-compression")]
+        if let Some(trace_dedup) = &self.trace_dedup {
+            return trace_dedup.get_async(doc_id, &self.cache).await;
+        }
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block_async(&checkpoint).await?;
         Self::get_document_bytes_from_block(block, doc_id, &checkpoint)

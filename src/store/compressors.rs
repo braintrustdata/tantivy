@@ -16,6 +16,10 @@ pub enum Compressor {
     /// Use the zstd compressor
     #[cfg(feature = "zstd-compression")]
     Zstd(ZstdCompressor),
+    /// Stores each distinct run of bytes once per segment, for documents that repeat each
+    /// other, such as the spans of an LLM trace. See [`TraceDedupCompressor`].
+    #[cfg(feature = "zstd-compression")]
+    TraceDedup(TraceDedupCompressor),
 }
 
 impl Serialize for Compressor {
@@ -38,6 +42,12 @@ impl Serialize for Compressor {
                 }
                 serializer.serialize_str(&zstd.ser_to_string())
             }
+            #[cfg(feature = "zstd-compression")]
+            Compressor::TraceDedup(trace_dedup) => serializer.serialize_str(
+                &trace_dedup
+                    .ser_to_string()
+                    .map_err(serde::ser::Error::custom)?,
+            ),
         }
     }
 }
@@ -54,6 +64,17 @@ impl<'de> Deserialize<'de> for Compressor {
             "lz4" => {
                 return Err(serde::de::Error::custom(
                     "unsupported variant `lz4`, please enable Tantivy's `lz4-compression` feature",
+                ))
+            }
+            #[cfg(feature = "zstd-compression")]
+            _ if buf.starts_with("trace_dedup") => Compressor::TraceDedup(
+                TraceDedupCompressor::deser_from_str(&buf).map_err(serde::de::Error::custom)?,
+            ),
+            #[cfg(not(feature = "zstd-compression"))]
+            _ if buf.starts_with("trace_dedup") => {
+                return Err(serde::de::Error::custom(
+                    "unsupported variant `trace_dedup`, please enable Tantivy's \
+                     `zstd-compression` feature",
                 ))
             }
             #[cfg(feature = "zstd-compression")]
@@ -78,6 +99,10 @@ impl<'de> Deserialize<'de> for Compressor {
                         "zstd",
                         #[cfg(feature = "zstd-compression")]
                         "zstd(compression_level=5)",
+                        #[cfg(feature = "zstd-compression")]
+                        "trace_dedup",
+                        #[cfg(feature = "zstd-compression")]
+                        "trace_dedup(compression_level=3,cluster_by=trace_id+created)",
                     ],
                 ));
             }
@@ -438,6 +463,105 @@ impl ZstdCompressor {
     }
 }
 
+/// Settings of the `trace_dedup` doc store.
+///
+/// Documents are laid out sorted by the `cluster_by` fields, so that documents which repeat each
+/// other end up next to each other, and bytes that already appeared in an earlier document of
+/// the segment are stored as a reference to it. Document ids are unaffected.
+///
+/// A segment is sorted and deduplicated as a whole when it is written. Merges therefore always
+/// rewrite the merged doc store rather than copying the stores of their sources.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceDedupCompressor {
+    /// The zstd compression level, if unset defaults to zstd::DEFAULT_COMPRESSION_LEVEL = 3
+    pub compression_level: Option<i32>,
+    /// Names of the stored fields to sort documents by, most significant first: typically the
+    /// field that identifies a trace, then a creation time. Text, bytes, facet, integer and
+    /// date values are compared. A document where a field is missing sorts first. Documents that
+    /// compare equal keep their document id order.
+    #[serde(default)]
+    pub cluster_by: Vec<String>,
+}
+
+#[cfg(feature = "zstd-compression")]
+impl TraceDedupCompressor {
+    fn deser_from_str(val: &str) -> Result<TraceDedupCompressor, String> {
+        let mut compressor = TraceDedupCompressor::default();
+        if val == "trace_dedup" {
+            return Ok(compressor);
+        }
+        let options = val
+            .strip_prefix("trace_dedup(")
+            .and_then(|val| val.strip_suffix(')'))
+            .ok_or_else(|| format!("expected trace_dedup or trace_dedup(...), but got {val}"))?;
+        for option in options.split(',') {
+            let (opt_name, value) = option
+                .split_once('=')
+                .ok_or_else(|| format!("no '=' found in option {option:?}"))?;
+            match opt_name {
+                "compression_level" => {
+                    compressor.compression_level = Some(value.parse::<i32>().map_err(|err| {
+                        format!("Could not parse value {value} of option {opt_name}, e: {err}")
+                    })?);
+                }
+                "cluster_by" => {
+                    compressor.cluster_by = value.split('+').map(str::to_string).collect();
+                }
+                _ => return Err(format!("unknown trace_dedup option {opt_name:?}")),
+            }
+        }
+        Ok(compressor)
+    }
+
+    fn ser_to_string(&self) -> Result<String, String> {
+        let mut opts = Vec::new();
+        if let Some(compression_level) = self.compression_level {
+            opts.push(format!("compression_level={compression_level}"));
+        }
+        if !self.cluster_by.is_empty() {
+            if let Some(field) = self
+                .cluster_by
+                .iter()
+                .find(|field| field.is_empty() || field.contains([',', '+', ')']))
+            {
+                return Err(format!(
+                    "cluster_by field names must not be empty or contain ',', '+' or ')', got \
+                     {field:?}"
+                ));
+            }
+            opts.push(format!("cluster_by={}", self.cluster_by.join("+")));
+        }
+        Ok(if opts.is_empty() {
+            "trace_dedup".to_string()
+        } else {
+            format!("trace_dedup({})", opts.join(","))
+        })
+    }
+
+    /// Resolves `cluster_by` to the ids documents carry for those fields.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn cluster_fields(&self, schema: &crate::schema::Schema) -> io::Result<Vec<u32>> {
+        self.cluster_by
+            .iter()
+            .map(|name| {
+                let field = schema.get_field(name).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("trace_dedup cluster_by field {name:?} is not in the schema"),
+                    )
+                })?;
+                if !schema.get_field_entry(field).is_stored() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("trace_dedup cluster_by field {name:?} is not a stored field"),
+                    ));
+                }
+                Ok(field.field_id())
+            })
+            .collect()
+    }
+}
+
 impl Default for Compressor {
     #[allow(unreachable_code)]
     fn default() -> Self {
@@ -477,6 +601,13 @@ impl CompressorContext {
                     _parameters,
                 )?)
             }
+            #[cfg(feature = "zstd-compression")]
+            Compressor::TraceDedup(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a trace_dedup doc store is not made of blocks",
+                ))
+            }
         })
     }
 
@@ -514,6 +645,8 @@ impl Compressor {
             Self::Lz4 => false,
             #[cfg(feature = "zstd-compression")]
             Self::Zstd(zstd_compressor) => zstd_compressor.dictionary.is_some(),
+            #[cfg(feature = "zstd-compression")]
+            Self::TraceDedup(_) => false,
         }
     }
 
@@ -527,6 +660,8 @@ impl Compressor {
             Self::Lz4 => None,
             #[cfg(feature = "zstd-compression")]
             Self::Zstd(zstd_compressor) => zstd_compressor.dictionary.as_ref().map(|d| d.path()),
+            #[cfg(feature = "zstd-compression")]
+            Self::TraceDedup(_) => None,
         }
     }
 
@@ -546,6 +681,8 @@ impl Compressor {
                 .as_ref()
                 .map(|dictionary| dictionary.load(directory))
                 .transpose(),
+            #[cfg(feature = "zstd-compression")]
+            Self::TraceDedup(_) => Ok(None),
         }
     }
 }
@@ -618,6 +755,33 @@ mod tests {
             ZstdCompressor::deser_from_str(&dict_only.ser_to_string()).unwrap(),
             dict_only
         );
+    }
+
+    #[test]
+    fn trace_dedup_serde_roundtrip() {
+        for (compressor, text) in [
+            (TraceDedupCompressor::default(), "\"trace_dedup\""),
+            (
+                TraceDedupCompressor {
+                    compression_level: Some(9),
+                    cluster_by: vec!["root_span_id".to_string(), "created".to_string()],
+                },
+                "\"trace_dedup(compression_level=9,cluster_by=root_span_id+created)\"",
+            ),
+        ] {
+            let compressor = Compressor::TraceDedup(compressor);
+            assert_eq!(serde_json::to_string(&compressor).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<Compressor>(text).unwrap(),
+                compressor
+            );
+        }
+        let unencodable = Compressor::TraceDedup(TraceDedupCompressor {
+            compression_level: None,
+            cluster_by: vec!["a+b".to_string()],
+        });
+        assert!(serde_json::to_string(&unencodable).is_err());
+        assert!(serde_json::from_str::<Compressor>("\"trace_dedup(level=3)\"").is_err());
     }
 
     #[test]

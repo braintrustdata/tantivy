@@ -573,7 +573,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "unknown variant `zsstd`, expected one of `none`, `lz4`, `zstd`, \
-             `zstd(compression_level=5)` at line 1 column 96"
+             `zstd(compression_level=5)`, `trace_dedup`, \
+             `trace_dedup(compression_level=3,cluster_by=trace_id+created)` at line 1 column 96"
                 .to_string()
         );
 

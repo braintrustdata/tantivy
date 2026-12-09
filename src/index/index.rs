@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-#[cfg(feature = "mmap")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use super::segment::Segment;
@@ -286,6 +284,7 @@ pub struct Index {
     schema: Schema,
     settings: IndexSettings,
     docstore_zstd_parameters: crate::store::ZstdEncoderParameters,
+    docstore_temp_dir: Option<PathBuf>,
     executor: Arc<Executor>,
     tokenizers: TokenizerManager,
     fast_field_tokenizers: TokenizerManager,
@@ -409,6 +408,7 @@ impl Index {
         Index {
             settings: metas.index_settings.clone(),
             docstore_zstd_parameters: Default::default(),
+            docstore_temp_dir: None,
             directory,
             schema,
             tokenizers: TokenizerManager::default(),
@@ -431,6 +431,20 @@ impl Index {
     /// Returns this handle's runtime docstore encoder overrides.
     pub fn docstore_zstd_parameters(&self) -> &crate::store::ZstdEncoderParameters {
         &self.docstore_zstd_parameters
+    }
+
+    /// Sets the directory where future doc store writers created from this handle put their
+    /// temporary files. Only [`Compressor::TraceDedup`](crate::store::Compressor::TraceDedup)
+    /// writers have any. `None`, the default, is the system's temporary directory.
+    /// This is not persisted.
+    pub fn set_docstore_temp_dir(&mut self, dir: Option<PathBuf>) {
+        self.docstore_temp_dir = dir;
+    }
+
+    /// Returns the directory doc store writers created from this handle put their temporary
+    /// files in.
+    pub fn docstore_temp_dir(&self) -> Option<&Path> {
+        self.docstore_temp_dir.as_deref()
     }
 
     /// Setter for the tokenizer manager.

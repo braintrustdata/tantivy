@@ -862,6 +862,7 @@ impl IndexMerger {
         &self,
         store_writer: &mut StoreWriter,
         doc_id_mapping: &SegmentDocIdMapping,
+        merged_doc_id_map: &[Vec<Option<DocId>>],
     ) -> crate::Result<()> {
         debug_time!("write-storable-fields");
         debug!("write-storable-field");
@@ -875,7 +876,23 @@ impl IndexMerger {
         let mut stacked_segments = 0usize;
         let mut copied_segments = 0usize;
 
-        if !doc_id_mapping.is_trivial() {
+        if store_writer.is_trace_dedup() {
+            let store_readers: Vec<_> = self
+                .readers
+                .iter()
+                .map(|reader| reader.get_store_reader(1))
+                .collect::<Result<_, _>>()?;
+            let sources: Vec<_> = store_readers
+                .iter()
+                .zip(&self.readers)
+                .map(|(store_reader, reader)| (store_reader, reader.alive_bitset()))
+                .collect();
+            store_writer.copy_all_with_mapping(
+                &sources,
+                (!doc_id_mapping.is_trivial()).then_some(merged_doc_id_map),
+            )?;
+            copied_segments = self.readers.len();
+        } else if !doc_id_mapping.is_trivial() {
             debug!("non-trivial-doc-id-mapping");
 
             let store_readers: Vec<_> = self
@@ -942,10 +959,7 @@ impl IndexMerger {
                     // rather than trusting `SegmentMeta` alone.
                     || store_reader.dictionary_used() != store_writer.compressor().has_dictionary()
                 {
-                    for doc_bytes_res in store_reader.iter_raw(reader.alive_bitset()) {
-                        let doc_bytes = doc_bytes_res?;
-                        store_writer.store_bytes(&doc_bytes)?;
-                    }
+                    store_writer.copy(&store_reader, reader.alive_bitset())?;
                     copied_segments += 1;
                 } else {
                     store_writer.stack(store_reader)?;
@@ -981,7 +995,7 @@ impl IndexMerger {
                 doc_id_mapping,
             } => {
                 debug!("write-storagefields");
-                self.write_storable_fields(&mut store_writer, &doc_id_mapping)?;
+                self.write_storable_fields(&mut store_writer, &doc_id_mapping, merged_doc_id_map)?;
                 tracing::debug_span!("close_store_writer").in_scope(|| store_writer.close())?;
                 Ok(MergeWriteTaskOutput::StorableFields)
             }

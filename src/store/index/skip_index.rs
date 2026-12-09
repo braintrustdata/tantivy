@@ -53,6 +53,7 @@ impl Layer {
     }
 }
 
+#[derive(Default)]
 pub struct SkipIndex {
     layers: Vec<Layer>,
 }
