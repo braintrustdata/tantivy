@@ -693,7 +693,7 @@ impl TraceDedupReader {
     /// Reads a document during a pass over the whole store in document id order. Columnar
     /// pages are decoded once, into every document they hold followed by where each one
     /// starts, and cached that way.
-    fn scan(&self, doc: DocId, cache: &ScanCache) -> crate::Result<OwnedBytes> {
+    fn scan(&self, doc: DocId, cache: &dyn PageCache) -> crate::Result<OwnedBytes> {
         match self.shared.locate(doc)? {
             Location::Columnar { page, row } => {
                 let key = self.shared.range(Kind::Columnar, page).start;
@@ -734,10 +734,18 @@ impl TraceDedupReader {
         &'b self,
         alive_bitset: Option<&'a AliveBitSet>,
     ) -> impl Iterator<Item = crate::Result<OwnedBytes>> + 'b {
-        let cache = ScanSourceCache { cache, source };
+        let cache = ScanCache::default();
         (0..self.shared.num_docs)
             .filter(move |&doc| alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)))
-            .map(move |doc| self.scan(doc, &cache))
+            .map(move |doc| {
+                self.scan(
+                    doc,
+                    &ScanSourceCache {
+                        cache: &cache,
+                        source: 0,
+                    },
+                )
+            })
     }
 }
 
