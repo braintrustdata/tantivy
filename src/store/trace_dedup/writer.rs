@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use common::{BinarySerializable, CountingWriter, OwnedBytes, TerminatingWrite};
 use zstd::bulk::Compressor;
@@ -11,7 +12,7 @@ use super::columnar::PageBuilder;
 use super::doc_layout::{append_sort_key, split_doc, Leaf};
 use super::extent::{restored_dictionary, ExtentWriter};
 use super::reader::{ScanCache, TraceDedupReader};
-use super::spill::{Spill, SpillBuffer, TempFileScratch};
+use super::spill::{read_exact_at, TempFileScratch};
 use super::{
     write_vint, zigzag, DIRECTORY_BLOCK_DOCS, DIRECTORY_COMPRESSION_LEVEL, FORMAT_VERSION,
     MAX_COLUMNAR_PAGE_DOCS_BYTES, MAX_COLUMNAR_VALUE, MAX_DICTIONARY, PAGE_SIZE, SMALL_DOC,
@@ -25,7 +26,6 @@ use crate::DocId;
 /// Bytes of buffered documents, and separately of log and of columnar pages, held in memory
 /// before they move to a temporary file. An index writer counts the documents held in memory
 /// towards its memory budget, and several merges can be writing at once.
-const SPILL_LIMIT: usize = 64 << 20;
 
 /// Documents with more values than this go to the extent log. Assigning columns to a new
 /// skeleton is quadratic in its values.
@@ -152,7 +152,7 @@ struct Waiting {
 struct Unsorted<'a> {
     cluster_fields: &'a [u32],
     stores: Vec<&'a StoreReader>,
-    buffer: SpillBuffer,
+    buffer: TempFileScratch,
     docs: Vec<Waiting>,
     sort_keys: Vec<u8>,
     sort_key_ends: Vec<u64>,
@@ -160,11 +160,11 @@ struct Unsorted<'a> {
 }
 
 impl<'a> Unsorted<'a> {
-    fn new(cluster_fields: &'a [u32], spill: Spill) -> Self {
+    fn new(cluster_fields: &'a [u32], temp_dir: Option<Arc<Path>>) -> Self {
         Unsorted {
             cluster_fields,
             stores: Vec::new(),
-            buffer: SpillBuffer::new(spill),
+            buffer: TempFileScratch::new(temp_dir),
             docs: Vec::new(),
             sort_keys: Vec::new(),
             sort_key_ends: Vec::new(),
@@ -259,12 +259,13 @@ impl<'a> Unsorted<'a> {
             docs,
             ..
         } = self;
-        let buffer = OwnedBytes::new(buffer.freeze()?);
+        let mut buffer = buffer.into_reader()?;
         Ok(order.into_iter().map(move |doc| {
             let doc = &docs[doc as usize];
             let bytes = if doc.store == BUFFERED {
-                let start = doc.at as usize;
-                buffer.slice(start..start + doc.len as usize)
+                let mut bytes = vec![0; doc.len as usize];
+                read_exact_at(&mut buffer, doc.at, &mut bytes)?;
+                OwnedBytes::new(bytes)
             } else {
                 stores[doc.store as usize].get_document_bytes(doc.at as DocId)?
             };
@@ -291,17 +292,17 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(spill: Spill) -> Self {
+    fn new(temp_dir: Option<Arc<Path>>) -> Self {
         Layout {
             num_docs: 0,
             is_columnar: Vec::new(),
             builder: PageBuilder::default(),
             page_docs_bytes: 0,
-            columnar_pages: TempFileScratch::new(spill.dir.clone()),
+            columnar_pages: TempFileScratch::new(temp_dir.clone()),
             columnar_sizes: Vec::new(),
             skeleton: Vec::new(),
             leaves: Vec::new(),
-            extents: ExtentWriter::new(spill),
+            extents: ExtentWriter::new(temp_dir),
         }
     }
 
@@ -347,9 +348,9 @@ pub(crate) struct TraceDedupWriter {
     parameters: ZstdEncoderParameters,
     /// Ids of the fields documents are sorted by, most significant first.
     cluster_fields: Vec<u32>,
-    spill: Spill,
+    temp_dir: Option<Arc<Path>>,
     /// Documents that arrived in no particular order, kept until `close` can sort them.
-    docs: SpillBuffer,
+    docs: TempFileScratch,
     /// Where each buffered document starts in `docs`, plus the total length.
     offsets: Vec<u64>,
     sort_keys: Vec<u8>,
@@ -370,34 +371,20 @@ impl TraceDedupWriter {
         cluster_fields: Vec<u32>,
         parameters: ZstdEncoderParameters,
     ) -> Self {
-        Self::with_spill_limit(out, level, cluster_fields, parameters, SPILL_LIMIT)
-    }
-
-    pub(super) fn with_spill_limit(
-        out: WritePtr,
-        level: Option<i32>,
-        cluster_fields: Vec<u32>,
-        parameters: ZstdEncoderParameters,
-        spill_limit: usize,
-    ) -> Self {
-        let spill = Spill {
-            limit: spill_limit,
-            dir: None,
-        };
         TraceDedupWriter {
             out: CountingWriter::wrap(out),
             level,
             parameters,
             cluster_fields,
-            docs: SpillBuffer::new(spill.clone()),
+            docs: TempFileScratch::default(),
             offsets: vec![0],
             sort_keys: Vec::new(),
             sort_key_ends: Vec::new(),
             found: Vec::new(),
             ids: Vec::new(),
-            layout: Layout::new(spill.clone()),
+            layout: Layout::new(None),
             last_key: Vec::new(),
-            spill,
+            temp_dir: None,
         }
     }
 
@@ -405,9 +392,9 @@ impl TraceDedupWriter {
     /// directory. The writer must not hold any document yet.
     pub fn with_temp_dir(mut self, dir: &Path) -> Self {
         debug_assert!(self.is_empty());
-        self.spill.dir = Some(dir.into());
-        self.docs = SpillBuffer::new(self.spill.clone());
-        self.layout = Layout::new(self.spill.clone());
+        self.temp_dir = Some(dir.into());
+        self.docs = TempFileScratch::new(self.temp_dir.clone());
+        self.layout = Layout::new(self.temp_dir.clone());
         self
     }
 
@@ -518,7 +505,7 @@ impl TraceDedupWriter {
         let cache = ScanCache::default();
         let mut streams: Vec<Box<dyn Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + '_>> =
             Vec::with_capacity(sources.len() + 1);
-        let mut unsorted = Unsorted::new(&cluster_fields, self.spill.clone());
+        let mut unsorted = Unsorted::new(&cluster_fields, self.temp_dir.clone());
         for (source, &(store, alive_bitset)) in sources.iter().enumerate() {
             let remap = remaps.map(|maps| maps[source].as_slice());
             let Some(reader) = store.trace_dedup() else {
@@ -590,12 +577,15 @@ impl TraceDedupWriter {
                 &self.sort_keys,
                 &self.sort_key_ends,
             );
-            let docs =
-                std::mem::replace(&mut self.docs, SpillBuffer::new(self.spill.clone())).freeze()?;
+            let mut docs = std::mem::take(&mut self.docs).into_reader()?;
+            let mut bytes = Vec::new();
             for &doc in &order {
                 let doc = doc as usize;
-                self.layout
-                    .add(&docs[self.offsets[doc] as usize..self.offsets[doc + 1] as usize])?;
+                let start = self.offsets[doc];
+                let len = self.offsets[doc + 1] - start;
+                bytes.resize(len as usize, 0);
+                read_exact_at(&mut docs, start, &mut bytes)?;
+                self.layout.add(&bytes)?;
             }
             self.ids = order.iter().map(|&doc| self.ids[doc as usize]).collect();
         }

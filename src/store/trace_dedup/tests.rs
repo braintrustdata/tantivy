@@ -111,21 +111,20 @@ fn small_spans(schema: &Schema, count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn write(docs: &[Vec<u8>], cluster_fields: Vec<u32>, spill_limit: usize) -> (StoreReader, usize) {
-    let file = write_file(docs, cluster_fields, spill_limit);
+fn write(docs: &[Vec<u8>], cluster_fields: Vec<u32>) -> (StoreReader, usize) {
+    let file = write_file(docs, cluster_fields);
     let len = file.len();
     (StoreReader::open(file, 10, None).unwrap(), len)
 }
 
-fn write_file(docs: &[Vec<u8>], cluster_fields: Vec<u32>, spill_limit: usize) -> FileSlice {
+fn write_file(docs: &[Vec<u8>], cluster_fields: Vec<u32>) -> FileSlice {
     let directory = RamDirectory::create();
     let path = Path::new("store");
-    let mut writer = TraceDedupWriter::with_spill_limit(
+    let mut writer = TraceDedupWriter::new(
         directory.open_write(path).unwrap(),
         None,
         cluster_fields,
         Default::default(),
-        spill_limit,
     );
     for doc in docs {
         writer.add(doc).unwrap();
@@ -216,7 +215,7 @@ fn growing_traces_are_stored_once() {
     let docs = growing_traces(&schema, 12, 40);
     let zstd_len = zstd_store_len(&docs);
     for fields in [Vec::new(), cluster_fields(&schema)] {
-        let (reader, len) = write(&docs, fields, usize::MAX);
+        let (reader, len) = write(&docs, fields);
         assert_reads_back(&docs, &reader);
         assert!(
             len * 4 < zstd_len,
@@ -231,7 +230,7 @@ fn small_documents_go_to_columnar_pages() {
     let docs = small_spans(&schema, 60_000);
     let zstd_len = zstd_store_len(&docs);
     for fields in [Vec::new(), cluster_fields(&schema)] {
-        let (reader, len) = write(&docs, fields, usize::MAX);
+        let (reader, len) = write(&docs, fields);
         assert_reads_back(&docs, &reader);
         assert!(
             len * 10 < zstd_len * 9,
@@ -254,7 +253,7 @@ fn mixed_and_unparseable_documents() {
     docs.push(b"not a document".to_vec());
     docs.extend(small_spans(&schema, 40));
     for fields in [Vec::new(), cluster_fields(&schema)] {
-        let (reader, _) = write(&docs, fields, usize::MAX);
+        let (reader, _) = write(&docs, fields);
         assert_reads_back(&docs, &reader);
     }
 }
@@ -264,7 +263,7 @@ fn layout_reads_documents_for_a_caller_that_does_its_own_io() {
     let schema = schema();
     let mut docs = small_spans(&schema, 500);
     docs.extend(growing_traces(&schema, 3, 12));
-    let file = write_file(&docs, cluster_fields(&schema), usize::MAX);
+    let file = write_file(&docs, cluster_fields(&schema));
     let (footer, body) = DocStoreFooter::extract_footer(file).unwrap();
     let (data, metadata) = body.split(footer.offset as usize);
     let layout = TraceDedupLayout::open(&metadata.read_bytes().unwrap()).unwrap();
@@ -304,39 +303,44 @@ fn layout_reads_documents_for_a_caller_that_does_its_own_io() {
 
 #[test]
 fn empty_store_and_single_document() {
-    let (reader, _) = write(&[], Vec::new(), usize::MAX);
+    let (reader, _) = write(&[], Vec::new());
     assert_reads_back(&[], &reader);
     let docs = small_spans(&schema(), 1);
-    let (reader, _) = write(&docs, cluster_fields(&schema()), usize::MAX);
+    let (reader, _) = write(&docs, cluster_fields(&schema()));
     assert_reads_back(&docs, &reader);
 }
 
-#[cfg(feature = "mmap")]
+// An empty store opens no scratch files. A nonempty store uses the configured
+// directory and surfaces a missing directory on its first buffered write.
 #[test]
-fn buffers_spill_to_disk() {
-    let schema = schema();
-    let mut docs = growing_traces(&schema, 4, 30);
-    docs.extend(small_spans(&schema, 3000));
-    let (reader, _) = write(&docs, cluster_fields(&schema), 4096);
-    assert_reads_back(&docs, &reader);
-
-    // The temporary files go to the directory the writer was given: one that is missing fails
-    // the write, and one that exists holds them.
-    let spill_into = |dir: &Path| {
-        let directory = RamDirectory::create();
-        let out = directory.open_write(Path::new("store")).unwrap();
-        let mut writer =
-            TraceDedupWriter::with_spill_limit(out, None, Vec::new(), Default::default(), 4096)
-                .with_temp_dir(dir);
-        docs.iter()
-            .try_for_each(|doc| writer.add(doc))
-            .and_then(|()| writer.close())
-            .map(|()| directory.open_read(Path::new("store")).unwrap())
-    };
+fn scratch_files_use_the_configured_directory() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(spill_into(&dir.path().join("missing")).is_err());
-    let reader = StoreReader::open(spill_into(dir.path()).unwrap(), 10, None).unwrap();
-    assert_reads_back(&docs, &reader);
+    let missing = dir.path().join("missing");
+    let directory = RamDirectory::create();
+    let writer = |name, dir: &Path| {
+        TraceDedupWriter::new(
+            directory.open_write(Path::new(name)).unwrap(),
+            None,
+            cluster_fields(&schema()),
+            Default::default(),
+        )
+        .with_temp_dir(dir)
+    };
+
+    writer("empty", &missing).close().unwrap();
+    let docs = small_spans(&schema(), 1);
+    assert_eq!(
+        writer("missing", &missing)
+            .add(&docs[0])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let mut writer = writer("configured", dir.path());
+    writer.add(&docs[0]).unwrap();
+    writer.close().unwrap();
+    let file = directory.open_read(Path::new("configured")).unwrap();
+    assert_reads_back(&docs, &StoreReader::open(file, 10, None).unwrap());
 }
 
 #[test]
@@ -344,7 +348,7 @@ fn iteration_skips_deleted_documents() {
     let schema = schema();
     let mut docs = small_spans(&schema, 300);
     docs.extend(growing_traces(&schema, 2, 10));
-    let (reader, _) = write(&docs, cluster_fields(&schema), usize::MAX);
+    let (reader, _) = write(&docs, cluster_fields(&schema));
     let deleted: Vec<u32> = (0..docs.len() as u32).filter(|id| id % 3 == 1).collect();
     let alive = AliveBitSet::for_test_from_deleted_docs(&deleted, docs.len() as u32);
     let scanned: Vec<_> = reader.iter_raw(Some(&alive)).map(Result::unwrap).collect();
@@ -377,7 +381,7 @@ fn merging_stores_matches_writing_their_documents_together() {
                 .map(|(_, doc)| doc.clone()),
         );
         sources.push((
-            write(part, cluster_fields(&schema), usize::MAX).0,
+            write(part, cluster_fields(&schema)).0,
             AliveBitSet::for_test_from_deleted_docs(&deleted, part.len() as u32),
         ));
     }
@@ -392,7 +396,7 @@ fn merging_stores_matches_writing_their_documents_together() {
     assert!(writer.mem_usage() <= survivors.len() * 8 + 8);
     writer.close().unwrap();
     let file = directory.open_read(Path::new("merged")).unwrap();
-    let (_, written_together) = write(&survivors, cluster_fields(&schema), usize::MAX);
+    let (_, written_together) = write(&survivors, cluster_fields(&schema));
     assert_eq!(file.len(), written_together);
     assert_reads_back(&survivors, &StoreReader::open(file, 10, None).unwrap());
 }
@@ -406,8 +410,8 @@ fn merging_stores_in_another_order_matches_writing_their_documents_together() {
     // A block store, a store laid out the way the target is, and one sorted by no field.
     let readers = [
         StoreReader::open(write_zstd_file(parts[0]), 1, None).unwrap(),
-        write(parts[1], cluster_fields(&schema), usize::MAX).0,
-        write(parts[2], Vec::new(), usize::MAX).0,
+        write(parts[1], cluster_fields(&schema)).0,
+        write(parts[2], Vec::new()).0,
     ];
     let mut alive = Vec::new();
     let mut survivors = Vec::new();
@@ -440,7 +444,7 @@ fn merging_stores_in_another_order_matches_writing_their_documents_together() {
     assert!(writer.mem_usage() <= survivors.len() * 8 + 8);
     writer.close().unwrap();
     let file = directory.open_read(Path::new("merged")).unwrap();
-    let (_, written_together) = write(&survivors, cluster_fields(&schema), usize::MAX);
+    let (_, written_together) = write(&survivors, cluster_fields(&schema));
     assert_eq!(file.len(), written_together);
     assert_reads_back(&survivors, &StoreReader::open(file, 10, None).unwrap());
 }

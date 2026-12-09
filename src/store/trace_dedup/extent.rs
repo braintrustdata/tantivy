@@ -12,10 +12,12 @@
 use std::collections::hash_map::Entry;
 use std::io;
 use std::ops::RangeInclusive;
+use std::path::Path;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use super::spill::{MappedLog, Spill};
+use super::spill::MappedLog;
 use super::{gear_table, hash64, MIN_MATCH, MIN_PAGE_USE, PAGE_SIZE};
 
 /// Bytes hashed to decide whether a position is an anchor, and fingerprinted to look it up.
@@ -160,9 +162,9 @@ pub(super) struct ExtentWriter {
 }
 
 impl ExtentWriter {
-    pub fn new(spill: Spill) -> Self {
+    pub fn new(dir: Option<Arc<Path>>) -> Self {
         ExtentWriter {
-            log: MappedLog::new(spill),
+            log: MappedLog::new(dir),
             doc_starts: vec![0],
             anchors: FxHashMap::default(),
             gear: gear_table(),

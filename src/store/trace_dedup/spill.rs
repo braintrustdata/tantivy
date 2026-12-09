@@ -1,21 +1,9 @@
-//! Append-only scratch space that moves from memory to an unnamed temporary file once it
-//! outgrows its limit.
+//! Append-only temporary files and the extent log.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
-
-/// When scratch space moves from memory to disk, and where its files go.
-#[derive(Clone)]
-pub(super) struct Spill {
-    /// The number of bytes a buffer keeps in memory before it moves to disk. Builds without
-    /// the `mmap` feature never spill.
-    pub limit: usize,
-    /// The directory the unnamed temporary files are created in, or the system's when `None`.
-    pub dir: Option<Arc<Path>>,
-}
 
 fn temp_file(dir: Option<&Path>) -> io::Result<File> {
     match dir {
@@ -24,6 +12,7 @@ fn temp_file(dir: Option<&Path>) -> io::Result<File> {
     }
 }
 
+#[derive(Default)]
 pub(super) struct TempFileScratch {
     dir: Option<Arc<Path>>,
     file: Option<BufWriter<File>>,
@@ -55,6 +44,14 @@ impl TempFileScratch {
         Ok(())
     }
 
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn memory_usage(&self) -> usize {
+        self.file.as_ref().map_or(0, BufWriter::capacity)
+    }
+
     pub fn into_reader(self) -> io::Result<Option<File>> {
         self.file
             .map(|file| file.into_inner().map_err(|error| error.into_error()))
@@ -62,83 +59,25 @@ impl TempFileScratch {
     }
 }
 
-pub(super) struct SpillBuffer {
-    memory: Vec<u8>,
-    spill: Spill,
-    len: u64,
-    #[cfg(feature = "mmap")]
-    file: Option<io::BufWriter<std::fs::File>>,
-}
-
-impl SpillBuffer {
-    pub fn new(spill: Spill) -> Self {
-        SpillBuffer {
-            memory: Vec::new(),
-            spill,
-            len: 0,
-            #[cfg(feature = "mmap")]
-            file: None,
-        }
+pub(super) fn read_exact_at(
+    file: &mut Option<File>,
+    offset: u64,
+    bytes: &mut [u8],
+) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
     }
-
-    pub fn len(&self) -> u64 {
-        self.len
+    let file = file.as_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(bytes, offset)
     }
-
-    pub fn memory_usage(&self) -> usize {
-        self.memory.capacity()
-    }
-
-    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.len += bytes.len() as u64;
-        #[cfg(feature = "mmap")]
-        {
-            if self.file.is_none() && self.memory.len() + bytes.len() > self.spill.limit {
-                let mut file =
-                    io::BufWriter::with_capacity(1 << 20, temp_file(self.spill.dir.as_deref())?);
-                file.write_all(&self.memory)?;
-                self.memory = Vec::new();
-                self.file = Some(file);
-            }
-            if let Some(file) = &mut self.file {
-                return file.write_all(bytes);
-            }
-        }
-        self.memory.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    pub fn freeze(self) -> io::Result<Frozen> {
-        #[cfg(feature = "mmap")]
-        if let Some(file) = self.file {
-            let file = file.into_inner().map_err(|error| error.into_error())?;
-            // The file is unnamed and owned by this process, so nothing else can change it
-            // while it is mapped.
-            let map = unsafe { memmap2::Mmap::map(&file)? };
-            return Ok(Frozen::Mapped(map));
-        }
-        Ok(Frozen::Memory(self.memory))
-    }
-}
-
-pub(super) enum Frozen {
-    Memory(Vec<u8>),
-    #[cfg(feature = "mmap")]
-    Mapped(memmap2::Mmap),
-}
-
-// Neither a vector's buffer nor a mapping moves when the value that owns it does.
-unsafe impl common::StableDeref for Frozen {}
-
-impl Deref for Frozen {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Frozen::Memory(bytes) => bytes,
-            #[cfg(feature = "mmap")]
-            Frozen::Mapped(map) => map,
-        }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)
     }
 }
 
@@ -151,18 +90,18 @@ pub(super) struct MappedLog {
     chunks: Vec<Vec<u8>>,
     len: u64,
     #[cfg(feature = "mmap")]
-    spill: Spill,
+    dir: Option<Arc<Path>>,
     #[cfg(feature = "mmap")]
     file: Option<std::fs::File>,
 }
 
 impl MappedLog {
-    pub fn new(_spill: Spill) -> Self {
+    pub fn new(_dir: Option<Arc<Path>>) -> Self {
         Self {
             chunks: Vec::new(),
             len: 0,
             #[cfg(feature = "mmap")]
-            spill: _spill,
+            dir: _dir,
             #[cfg(feature = "mmap")]
             file: None,
         }
@@ -176,7 +115,7 @@ impl MappedLog {
     fn extend(&mut self) -> io::Result<()> {
         let file = match &self.file {
             Some(file) => file,
-            None => self.file.insert(temp_file(self.spill.dir.as_deref())?),
+            None => self.file.insert(temp_file(self.dir.as_deref())?),
         };
         let offset = self.len;
         file.set_len(offset + CHUNK as u64)?;
