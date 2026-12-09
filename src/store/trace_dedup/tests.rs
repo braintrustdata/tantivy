@@ -654,3 +654,58 @@ fn index_commits_and_merges() {
     merge_into(zstd.clone(), trace_dedup.clone());
     merge_into(trace_dedup, zstd);
 }
+
+// Stored fields must follow the merger's doc IDs even when equal cluster keys
+// are interleaved across sorted segments and some documents have been deleted.
+#[test]
+fn index_sorted_merge_preserves_stored_doc_ids() -> crate::Result<()> {
+    use crate::{IndexSortByField, Order};
+
+    let schema = schema();
+    let id = schema.get_field("id")?;
+    let trace = schema.get_field("trace")?;
+    let index = Index::builder()
+        .schema(schema)
+        .settings(IndexSettings {
+            sort_by_field: Some(IndexSortByField {
+                field: "id".to_string(),
+                order: Order::Desc,
+            }),
+            docstore_compression: Compressor::TraceDedup(TraceDedupCompressor {
+                compression_level: None,
+                cluster_by: vec!["trace".to_string()],
+            }),
+            ..Default::default()
+        })
+        .create_in_ram()?;
+    let mut writer: IndexWriter = index.writer_for_tests()?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for ids in [[8, 6, 4, 2], [7, 5, 3, 1]] {
+        for value in ids {
+            let key = if value == 6 || value == 3 {
+                "deleted"
+            } else {
+                "retained"
+            };
+            writer.add_document(crate::doc!(id => value as u64, trace => key))?;
+        }
+        writer.commit()?;
+    }
+    writer.delete_term(Term::from_field_text(trace, "deleted"));
+    writer.commit()?;
+    writer.merge(&index.searchable_segment_ids()?).wait()?;
+
+    let searcher = index.reader()?.searcher();
+    assert_eq!(searcher.segment_readers().len(), 1);
+    let segment = &searcher.segment_readers()[0];
+    assert_eq!(segment.max_doc(), 6);
+    let store = segment.get_store_reader(1)?;
+    for (doc_id, value) in [8, 7, 5, 4, 2, 1].into_iter().enumerate() {
+        let doc: TantivyDocument = store.get(doc_id as u32)?;
+        assert_eq!(
+            doc.get_first(id).and_then(|value| value.as_u64()),
+            Some(value)
+        );
+    }
+    Ok(())
+}

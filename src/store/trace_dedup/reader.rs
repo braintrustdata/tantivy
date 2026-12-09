@@ -618,10 +618,10 @@ impl TraceDedupReader {
 
     /// Every live document with its id, in the order documents are laid out. Pages are then
     /// read front to back, so this is the cheapest way to read a whole store.
-    pub fn iter_in_layout_order<'a: 'b, 'b>(
-        &'b self,
-        alive_bitset: Option<&'a AliveBitSet>,
-    ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'b {
+    pub fn iter_in_layout_order<'a>(
+        &'a self,
+        is_live: impl Fn(DocId) -> bool + 'a,
+    ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
         let num_docs = self.shared.num_docs;
         let mut doc_at = vec![0u32; self.shared.positions.len()];
         for (doc, &position) in self.shared.positions.iter().enumerate() {
@@ -635,7 +635,7 @@ impl TraceDedupReader {
         let mut previous_len = 0;
         (0..num_docs)
             .map(move |position| doc_at.get(position as usize).copied().unwrap_or(position))
-            .filter(move |&doc| alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)))
+            .filter(move |&doc| is_live(doc))
             .map(move |doc| {
                 let bytes = match self.shared.locate(doc)? {
                     Location::Columnar { page: index, row } => {

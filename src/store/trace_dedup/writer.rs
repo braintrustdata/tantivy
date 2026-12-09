@@ -79,21 +79,33 @@ fn renumbered<'a>(
     reader: &'a TraceDedupReader,
     alive_bitset: Option<&'a AliveBitSet>,
     first_id: DocId,
+    remap: Option<&'a [Option<DocId>]>,
 ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
-    let live_before: Option<Vec<DocId>> = alive_bitset.map(|bitset| {
+    let live_before = alive_bitset.filter(|_| remap.is_none()).map(|bitset| {
         let mut live = 0;
         (0..reader.num_docs())
             .map(|doc| {
+                let before = live;
                 live += DocId::from(bitset.is_alive(doc));
-                live - DocId::from(bitset.is_alive(doc))
+                before
             })
-            .collect()
+            .collect::<Vec<_>>()
     });
-    reader.iter_in_layout_order(alive_bitset).map(move |doc| {
-        let (doc, bytes) = doc?;
-        let live_before = live_before.as_ref().map_or(doc, |live| live[doc as usize]);
-        Ok((first_id + live_before, bytes))
-    })
+    reader
+        .iter_in_layout_order(move |doc| match remap {
+            Some(map) => map[doc as usize].is_some(),
+            None => alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)),
+        })
+        .map(move |doc| {
+            let (doc, bytes) = doc?;
+            let id = match remap {
+                Some(map) => {
+                    map[doc as usize].expect("the layout iterator skips deleted documents")
+                }
+                None => first_id + live_before.as_ref().map_or(doc, |live| live[doc as usize]),
+            };
+            Ok((id, bytes))
+        })
 }
 
 /// Documents by their index in arrival order, in the order they are laid out: by sort key,
@@ -195,6 +207,7 @@ impl<'a> Unsorted<'a> {
         store: &'a StoreReader,
         alive_bitset: Option<&AliveBitSet>,
         first_id: DocId,
+        remap: Option<&[Option<DocId>]>,
     ) -> crate::Result<DocId> {
         let index = self.stores.len() as u32;
         self.stores.push(store);
@@ -202,7 +215,13 @@ impl<'a> Unsorted<'a> {
         for block in store.iter_blocks() {
             let (checkpoint, block) = block?;
             for doc in checkpoint.doc_range.clone() {
-                if alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)) {
+                let new_id = match remap {
+                    Some(map) => map[doc as usize],
+                    None => alive_bitset
+                        .map_or(true, |bitset| bitset.is_alive(doc))
+                        .then_some(id),
+                };
+                if let Some(new_id) = new_id {
                     let bytes = StoreReader::get_document_bytes_from_block(
                         block.clone(),
                         doc,
@@ -210,7 +229,7 @@ impl<'a> Unsorted<'a> {
                     )?;
                     let read_again =
                         bytes.len() >= MIN_REREAD_DOC && 2 * bytes.len() >= block.len();
-                    self.push(id, &bytes, read_again.then_some((index, doc)))?;
+                    self.push(new_id, &bytes, read_again.then_some((index, doc)))?;
                     id += 1;
                 }
             }
@@ -468,7 +487,7 @@ impl TraceDedupWriter {
         reader: &TraceDedupReader,
         alive_bitset: Option<&AliveBitSet>,
     ) -> crate::Result<()> {
-        for doc in renumbered(reader, alive_bitset, self.num_docs()) {
+        for doc in renumbered(reader, alive_bitset, self.num_docs(), None) {
             let (id, bytes) = doc?;
             self.add_as(id, &bytes)?;
         }
@@ -482,18 +501,23 @@ impl TraceDedupWriter {
     /// Stores that sort by this writer's fields are read front to back. The documents of the
     /// other stores are sorted first, see [`Unsorted`]. All of them are then merged by sort
     /// key and written as they come.
-    pub fn merge(&mut self, sources: &[(&StoreReader, Option<&AliveBitSet>)]) -> crate::Result<()> {
+    pub fn merge(
+        &mut self,
+        sources: &[(&StoreReader, Option<&AliveBitSet>)],
+        remaps: Option<&[Vec<Option<DocId>>]>,
+    ) -> crate::Result<()> {
         let cluster_fields = self.cluster_fields.clone();
         let mut first_id = self.num_docs();
         let mut streams: Vec<Box<dyn Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + '_>> =
             Vec::with_capacity(sources.len() + 1);
         let mut unsorted = Unsorted::new(&cluster_fields, self.spill.clone());
-        for &(store, alive_bitset) in sources {
+        for (source, &(store, alive_bitset)) in sources.iter().enumerate() {
+            let remap = remaps.map(|maps| maps[source].as_slice());
             let Some(reader) = store.trace_dedup() else {
-                first_id = unsorted.add_block_store(store, alive_bitset, first_id)?;
+                first_id = unsorted.add_block_store(store, alive_bitset, first_id, remap)?;
                 continue;
             };
-            let documents = renumbered(reader, alive_bitset, first_id);
+            let documents = renumbered(reader, alive_bitset, first_id, remap);
             first_id +=
                 alive_bitset.map_or(reader.num_docs(), |bitset| bitset.num_alive_docs() as DocId);
             if reader.cluster_fields() == cluster_fields {
@@ -505,18 +529,17 @@ impl TraceDedupWriter {
                 }
             }
         }
-        if streams.is_empty() {
-            // Nothing to merge with: the sorted documents are already in layout order.
-            for doc in unsorted.into_sorted()? {
+        if !unsorted.docs.is_empty() {
+            streams.push(Box::new(unsorted.into_sorted()?));
+        }
+        if streams.len() <= 1 {
+            for doc in streams.into_iter().flatten() {
                 let (id, bytes) = doc?;
                 self.check_fits(&bytes)?;
                 self.ids.push(id);
                 self.layout.add(&bytes)?;
             }
             return Ok(());
-        }
-        if !unsorted.docs.is_empty() {
-            streams.push(Box::new(unsorted.into_sorted()?));
         }
         let mut found = Vec::new();
         // The next document of each source, and those documents by sort key and id.

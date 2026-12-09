@@ -314,11 +314,26 @@ impl StoreWriter {
         &mut self,
         sources: &[(&StoreReader, Option<&AliveBitSet>)],
     ) -> crate::Result<()> {
+        self.copy_all_with_mapping(sources, None)
+    }
+
+    pub(crate) fn copy_all_with_mapping(
+        &mut self,
+        sources: &[(&StoreReader, Option<&AliveBitSet>)],
+        remaps: Option<&[Vec<Option<DocId>>]>,
+    ) -> crate::Result<()> {
         #[cfg(feature = "zstd-compression")]
         if let Sink::TraceDedup(writer) = &mut self.sink {
             if writer.is_empty() {
-                return writer.merge(sources);
+                return writer.merge(sources, remaps);
             }
+        }
+        if remaps.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "doc id remapping requires an empty trace_dedup writer",
+            )
+            .into());
         }
         for &(source, alive_bitset) in sources {
             self.copy(source, alive_bitset)?;
