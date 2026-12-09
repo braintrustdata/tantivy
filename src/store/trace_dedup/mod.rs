@@ -48,6 +48,7 @@ pub use self::reader::{TraceDedupExtents, TraceDedupLayout, TraceDedupLocation, 
 pub(crate) use self::writer::TraceDedupWriter;
 
 /// Uncompressed size of a log page, and the target size of a columnar page.
+/// Version 1 fixes this size at 64 KiB. Changing it requires a new format version.
 const PAGE_SIZE: usize = 64 << 10;
 
 /// Documents per directory block.

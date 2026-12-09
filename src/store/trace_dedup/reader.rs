@@ -21,6 +21,10 @@ use crate::DocId;
 /// id order, which is not the order they are laid out in, so pages are revisited.
 const SCAN_CACHE_BYTES: usize = 64 << 20;
 
+/// Zstd's bundled presets stay within this window. Encoder overrides for metadata and
+/// directory blocks must keep the window within the same limit.
+const MAX_PLAIN_WINDOW_LOG: u32 = 27;
+
 #[derive(Clone, Copy)]
 enum Kind {
     Columnar,
@@ -130,7 +134,7 @@ fn decompress(
     // advertised size alone cannot trigger an equally large allocation.
     if limit.is_none() && len > 1 << 20 {
         let mut decoder = zstd::stream::read::Decoder::new(frame)?;
-        decoder.window_log_max(27)?;
+        decoder.window_log_max(MAX_PLAIN_WINDOW_LOG)?;
         decoder.take(u64::from(len) + 1).read_to_end(&mut block)?;
         if block.len() != len as usize {
             return Err(invalid_data("trace_dedup block size mismatch"));
