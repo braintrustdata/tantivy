@@ -10,7 +10,7 @@ use zstd::zstd_safe::CParameter;
 use super::columnar::PageBuilder;
 use super::doc_layout::{append_sort_key, split_doc, Leaf};
 use super::extent::{restored_dictionary, ExtentWriter};
-use super::reader::TraceDedupReader;
+use super::reader::{ScanCache, TraceDedupReader};
 use super::spill::{Spill, SpillBuffer};
 use super::{
     write_vint, zigzag, DIRECTORY_BLOCK_DOCS, DIRECTORY_COMPRESSION_LEVEL, FORMAT_VERSION,
@@ -80,6 +80,8 @@ fn renumbered<'a>(
     alive_bitset: Option<&'a AliveBitSet>,
     first_id: DocId,
     remap: Option<&'a [Option<DocId>]>,
+    cache: &'a ScanCache,
+    source: usize,
 ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
     let live_before = alive_bitset.filter(|_| remap.is_none()).map(|bitset| {
         let mut live = 0;
@@ -92,10 +94,14 @@ fn renumbered<'a>(
             .collect::<Vec<_>>()
     });
     reader
-        .iter_in_layout_order(move |doc| match remap {
-            Some(map) => map[doc as usize].is_some(),
-            None => alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)),
-        })
+        .iter_in_layout_order(
+            move |doc| match remap {
+                Some(map) => map[doc as usize].is_some(),
+                None => alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)),
+            },
+            cache,
+            source,
+        )
         .map(move |doc| {
             let (doc, bytes) = doc?;
             let id = match remap {
@@ -487,7 +493,8 @@ impl TraceDedupWriter {
         reader: &TraceDedupReader,
         alive_bitset: Option<&AliveBitSet>,
     ) -> crate::Result<()> {
-        for doc in renumbered(reader, alive_bitset, self.num_docs(), None) {
+        let cache = ScanCache::default();
+        for doc in renumbered(reader, alive_bitset, self.num_docs(), None, &cache, 0) {
             let (id, bytes) = doc?;
             self.add_as(id, &bytes)?;
         }
@@ -508,6 +515,7 @@ impl TraceDedupWriter {
     ) -> crate::Result<()> {
         let cluster_fields = self.cluster_fields.clone();
         let mut first_id = self.num_docs();
+        let cache = ScanCache::default();
         let mut streams: Vec<Box<dyn Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + '_>> =
             Vec::with_capacity(sources.len() + 1);
         let mut unsorted = Unsorted::new(&cluster_fields, self.spill.clone());
@@ -517,7 +525,7 @@ impl TraceDedupWriter {
                 first_id = unsorted.add_block_store(store, alive_bitset, first_id, remap)?;
                 continue;
             };
-            let documents = renumbered(reader, alive_bitset, first_id, remap);
+            let documents = renumbered(reader, alive_bitset, first_id, remap, &cache, source);
             first_id +=
                 alive_bitset.map_or(reader.num_docs(), |bitset| bitset.num_alive_docs() as DocId);
             if reader.cluster_fields() == cluster_fields {

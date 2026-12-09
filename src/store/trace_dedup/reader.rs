@@ -369,27 +369,47 @@ impl PageCache for NoCache {
     fn put(&self, _key: usize, _block: OwnedBytes) {}
 }
 
-/// Cache for one pass over a store, bounded by bytes rather than by entries.
-struct ScanCache {
-    blocks: Mutex<(LruCache<usize, OwnedBytes>, usize)>,
+/// Cache for a layout-order scan, bounded by bytes across all source stores.
+pub(super) struct ScanCache {
+    blocks: Mutex<(LruCache<(usize, usize), OwnedBytes>, usize)>,
 }
 
-impl PageCache for ScanCache {
+impl Default for ScanCache {
+    fn default() -> Self {
+        Self {
+            blocks: Mutex::new((LruCache::unbounded(), 0)),
+        }
+    }
+}
+
+struct ScanSourceCache<'a> {
+    cache: &'a ScanCache,
+    source: usize,
+}
+
+impl PageCache for ScanSourceCache<'_> {
     fn get(&self, key: usize) -> Option<OwnedBytes> {
-        self.blocks.lock().unwrap().0.get(&key).cloned()
+        self.cache
+            .blocks
+            .lock()
+            .unwrap()
+            .0
+            .get(&(self.source, key))
+            .cloned()
     }
 
     fn put(&self, key: usize, block: OwnedBytes) {
-        let mut guard = self.blocks.lock().unwrap();
+        if block.len() > SCAN_CACHE_BYTES {
+            return;
+        }
+        let mut guard = self.cache.blocks.lock().unwrap();
         let (blocks, bytes) = &mut *guard;
         *bytes += block.len();
-        if let Some(replaced) = blocks.put(key, block) {
+        if let Some(replaced) = blocks.put((self.source, key), block) {
             *bytes -= replaced.len();
         }
-        while *bytes > SCAN_CACHE_BYTES && blocks.len() > 1 {
-            let Some((_, evicted)) = blocks.pop_lru() else {
-                break;
-            };
+        while *bytes > SCAN_CACHE_BYTES {
+            let (_, evicted) = blocks.pop_lru().expect("a nonempty cache is over budget");
             *bytes -= evicted.len();
         }
     }
@@ -621,15 +641,15 @@ impl TraceDedupReader {
     pub fn iter_in_layout_order<'a>(
         &'a self,
         is_live: impl Fn(DocId) -> bool + 'a,
+        cache: &'a ScanCache,
+        source: usize,
     ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
         let num_docs = self.shared.num_docs;
         let mut doc_at = vec![0u32; self.shared.positions.len()];
         for (doc, &position) in self.shared.positions.iter().enumerate() {
             doc_at[position as usize] = doc as u32;
         }
-        let cache = ScanCache {
-            blocks: Mutex::new((LruCache::unbounded(), 0)),
-        };
+        let cache = ScanSourceCache { cache, source };
         let mut page: Option<(usize, OwnedBytes)> = None;
         let mut cursor = PageCursor::default();
         let mut previous_len = 0;
@@ -714,9 +734,7 @@ impl TraceDedupReader {
         &'b self,
         alive_bitset: Option<&'a AliveBitSet>,
     ) -> impl Iterator<Item = crate::Result<OwnedBytes>> + 'b {
-        let cache = ScanCache {
-            blocks: Mutex::new((LruCache::unbounded(), 0)),
-        };
+        let cache = ScanSourceCache { cache, source };
         (0..self.shared.num_docs)
             .filter(move |&doc| alive_bitset.map_or(true, |bitset| bitset.is_alive(doc)))
             .map(move |doc| self.scan(doc, &cache))
