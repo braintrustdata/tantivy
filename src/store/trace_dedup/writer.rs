@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use common::{BinarySerializable, CountingWriter, OwnedBytes, TerminatingWrite};
@@ -11,7 +11,7 @@ use super::columnar::PageBuilder;
 use super::doc_layout::{append_sort_key, split_doc, Leaf};
 use super::extent::{restored_dictionary, ExtentWriter};
 use super::reader::{ScanCache, TraceDedupReader};
-use super::spill::{Spill, SpillBuffer};
+use super::spill::{Spill, SpillBuffer, TempFileScratch};
 use super::{
     write_vint, zigzag, DIRECTORY_BLOCK_DOCS, DIRECTORY_COMPRESSION_LEVEL, FORMAT_VERSION,
     MAX_COLUMNAR_PAGE_DOCS_BYTES, MAX_COLUMNAR_VALUE, MAX_DICTIONARY, PAGE_SIZE, SMALL_DOC,
@@ -282,7 +282,7 @@ struct Layout {
     builder: PageBuilder,
     /// Bytes of the documents in the page being built.
     page_docs_bytes: usize,
-    columnar_pages: SpillBuffer,
+    columnar_pages: TempFileScratch,
     /// Per columnar page: uncompressed length and document count.
     columnar_sizes: Vec<(usize, usize)>,
     skeleton: Vec<u8>,
@@ -297,7 +297,7 @@ impl Layout {
             is_columnar: Vec::new(),
             builder: PageBuilder::default(),
             page_docs_bytes: 0,
-            columnar_pages: SpillBuffer::new(spill.clone()),
+            columnar_pages: TempFileScratch::new(spill.dir.clone()),
             columnar_sizes: Vec::new(),
             skeleton: Vec::new(),
             leaves: Vec::new(),
@@ -637,41 +637,41 @@ impl TraceDedupWriter {
         let frame_compressor =
             |level, dictionary: &[u8]| compressor(level, dictionary, &parameters);
 
-        let columnar_pages = columnar_pages.freeze()?;
-        let mut page_starts = Vec::with_capacity(columnar_sizes.len());
-        let mut start = 0usize;
-        for &(len, _) in &columnar_sizes {
-            page_starts.push(start);
-            start += len;
-        }
-        // The dictionary is the content of a few evenly spaced pages. Pages of one segment
-        // share skeletons and frequent values, and this costs nothing to build.
         let mut columnar_dictionary = Vec::new();
-        if columnar_sizes.len() >= MIN_PAGES_FOR_DICTIONARY {
-            let stride = columnar_sizes.len() / DICTIONARY_SAMPLE_PAGES;
-            for page in (0..columnar_sizes.len())
-                .step_by(stride)
-                .take(DICTIONARY_SAMPLE_PAGES)
-            {
-                let len = columnar_sizes[page].0;
-                if columnar_dictionary.len() + len > MAX_DICTIONARY {
-                    break;
+        let mut columnar_lens = Vec::with_capacity(columnar_sizes.len());
+        if let Some(mut file) = columnar_pages.into_reader()? {
+            if columnar_sizes.len() >= MIN_PAGES_FOR_DICTIONARY {
+                let stride = columnar_sizes.len() / DICTIONARY_SAMPLE_PAGES;
+                let pages = columnar_sizes.iter().scan(0u64, |offset, &(len, _)| {
+                    let start = *offset;
+                    *offset += len as u64;
+                    Some((start, len))
+                });
+                for (start, len) in pages.step_by(stride).take(DICTIONARY_SAMPLE_PAGES) {
+                    let old_len = columnar_dictionary.len();
+                    if old_len + len > MAX_DICTIONARY {
+                        break;
+                    }
+                    columnar_dictionary.resize(old_len + len, 0);
+                    file.seek(SeekFrom::Start(start))?;
+                    file.read_exact(&mut columnar_dictionary[old_len..])?;
                 }
-                columnar_dictionary
-                    .extend_from_slice(&columnar_pages[page_starts[page]..page_starts[page] + len]);
+            }
+            file.rewind()?;
+            let mut pages = BufReader::with_capacity(1 << 20, file);
+            let mut page = Vec::new();
+            let mut page_compressor = frame_compressor(level, &columnar_dictionary)?;
+            for &(len, _) in &columnar_sizes {
+                page.resize(len, 0);
+                pages.read_exact(&mut page)?;
+                columnar_lens.push(write_block(
+                    &mut out,
+                    &page,
+                    &mut page_compressor,
+                    &mut buffer,
+                )?);
             }
         }
-        let mut page_compressor = frame_compressor(level, &columnar_dictionary)?;
-        let mut columnar_lens = Vec::with_capacity(columnar_sizes.len());
-        for (&start, &(len, _)) in page_starts.iter().zip(&columnar_sizes) {
-            columnar_lens.push(write_block(
-                &mut out,
-                &columnar_pages[start..start + len],
-                &mut page_compressor,
-                &mut buffer,
-            )?);
-        }
-        drop(columnar_pages);
 
         let (log, recipes, restored) = extents.finish();
         let log_dictionary = restored_dictionary(&restored, &log, MAX_DICTIONARY);

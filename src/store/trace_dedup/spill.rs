@@ -1,7 +1,8 @@
 //! Append-only scratch space that moves from memory to an unnamed temporary file once it
 //! outgrows its limit.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,13 +17,48 @@ pub(super) struct Spill {
     pub dir: Option<Arc<Path>>,
 }
 
-impl Spill {
-    #[cfg(feature = "mmap")]
-    fn file(&self) -> io::Result<std::fs::File> {
-        match &self.dir {
-            Some(dir) => tempfile::tempfile_in(dir),
-            None => tempfile::tempfile(),
+fn temp_file(dir: Option<&Path>) -> io::Result<File> {
+    match dir {
+        Some(dir) => tempfile::tempfile_in(dir),
+        None => tempfile::tempfile(),
+    }
+}
+
+pub(super) struct TempFileScratch {
+    dir: Option<Arc<Path>>,
+    file: Option<BufWriter<File>>,
+    len: u64,
+}
+
+impl TempFileScratch {
+    pub fn new(dir: Option<Arc<Path>>) -> Self {
+        Self {
+            dir,
+            file: None,
+            len: 0,
         }
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(BufWriter::with_capacity(
+                1 << 20,
+                temp_file(self.dir.as_deref())?,
+            )),
+        };
+        file.write_all(bytes)?;
+        self.len += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub fn into_reader(self) -> io::Result<Option<File>> {
+        self.file
+            .map(|file| file.into_inner().map_err(|error| error.into_error()))
+            .transpose()
     }
 }
 
@@ -57,9 +93,9 @@ impl SpillBuffer {
         self.len += bytes.len() as u64;
         #[cfg(feature = "mmap")]
         {
-            use std::io::Write;
             if self.file.is_none() && self.memory.len() + bytes.len() > self.spill.limit {
-                let mut file = io::BufWriter::with_capacity(1 << 20, self.spill.file()?);
+                let mut file =
+                    io::BufWriter::with_capacity(1 << 20, temp_file(self.spill.dir.as_deref())?);
                 file.write_all(&self.memory)?;
                 self.memory = Vec::new();
                 self.file = Some(file);
@@ -140,7 +176,7 @@ impl MappedLog {
     fn extend(&mut self) -> io::Result<()> {
         let file = match &self.file {
             Some(file) => file,
-            None => self.file.insert(self.spill.file()?),
+            None => self.file.insert(temp_file(self.spill.dir.as_deref())?),
         };
         let offset = self.len;
         file.set_len(offset + CHUNK as u64)?;
