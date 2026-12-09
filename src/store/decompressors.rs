@@ -94,7 +94,7 @@ mod context {
     use crate::store::{compression_zstd_block, dictionary_cache};
 
     pub(crate) struct DecompressionContext {
-        idle_zstd: Mutex<Option<DCtx<'static>>>,
+        zstd: Mutex<Vec<DCtx<'static>>>,
         prepared_dictionary: Option<DecoderDictionary<'static>>,
     }
 
@@ -117,7 +117,7 @@ mod context {
         pub(crate) fn new(dictionary: Option<Arc<[u8]>>) -> Self {
             Self {
                 prepared_dictionary: dictionary.as_deref().map(DecoderDictionary::copy),
-                idle_zstd: Mutex::new(None),
+                zstd: Mutex::new(Vec::new()),
             }
         }
 
@@ -126,7 +126,7 @@ mod context {
             compressed: &[u8],
             decompressed: &mut Vec<u8>,
         ) -> io::Result<()> {
-            let context = self.idle_zstd.lock().unwrap().take();
+            let context = self.zstd.lock().unwrap().pop();
             let mut context = context.unwrap_or_else(DCtx::create);
             let result = compression_zstd_block::decompress(
                 compressed,
@@ -134,10 +134,7 @@ mod context {
                 &mut context,
                 self.prepared_dictionary.as_ref(),
             );
-            let mut idle = self.idle_zstd.lock().unwrap();
-            if idle.is_none() {
-                *idle = Some(context);
-            }
+            self.zstd.lock().unwrap().push(context);
             result
         }
     }
@@ -259,7 +256,7 @@ mod context {
                         assert!(Decompressor::Zstd.decompress(&corrupt, &context).is_err());
                     }
                     assert_eq!(Decompressor::Zstd.decompress(&compressed, &context)?, data);
-                    assert!(context.idle_zstd.lock().unwrap().is_some());
+                    assert_eq!(context.zstd.lock().unwrap().len(), 1);
                 }
             }
             Ok(())
