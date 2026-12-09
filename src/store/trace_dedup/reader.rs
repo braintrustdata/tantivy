@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -7,7 +7,8 @@ use lru::LruCache;
 
 use super::columnar::PageCursor;
 use super::{
-    invalid_data, read_size, take_slice, try_read_vint, unzigzag, FORMAT_VERSION, MAX_DICTIONARY,
+    invalid_data, read_size, take_slice, try_read_vint, unzigzag, FORMAT_VERSION,
+    MAX_COLUMNAR_PAGE_DOCS_BYTES, MAX_DICTIONARY, MAX_DOCUMENT_SIZE, PAGE_SIZE, SMALL_DOC,
 };
 use crate::directory::FileSlice;
 use crate::error::DataCorruption;
@@ -111,9 +112,32 @@ pub(crate) struct Shared {
     plain_context: DecompressionContext,
 }
 
-fn decompress(compressed: &[u8], context: &DecompressionContext) -> io::Result<OwnedBytes> {
+fn decompress(
+    compressed: &[u8],
+    context: &DecompressionContext,
+    limit: Option<usize>,
+) -> io::Result<OwnedBytes> {
+    let mut pos = 0;
+    let len = u32::from_le_bytes(take_slice(compressed, &mut pos, 4)?.try_into().unwrap());
+    let frame = &compressed[pos..];
+    let frame_len = zstd::zstd_safe::get_frame_content_size(frame)
+        .map_err(|_| invalid_data("invalid trace_dedup zstd frame header"))?;
+    if frame_len != Some(u64::from(len)) || limit.is_some_and(|limit| len as usize > limit) {
+        return Err(invalid_data("invalid trace_dedup decompressed block size"));
+    }
     let mut block = Vec::new();
-    context.decompress_zstd(compressed, &mut block)?;
+    // Metadata and directories have no dictionary. Stream large blocks so their
+    // advertised size alone cannot trigger an equally large allocation.
+    if limit.is_none() && len > 1 << 20 {
+        let mut decoder = zstd::stream::read::Decoder::new(frame)?;
+        decoder.window_log_max(27)?;
+        decoder.take(u64::from(len) + 1).read_to_end(&mut block)?;
+        if block.len() != len as usize {
+            return Err(invalid_data("trace_dedup block size mismatch"));
+        }
+    } else {
+        context.decompress_zstd(compressed, &mut block)?;
+    }
     Ok(OwnedBytes::new(block))
 }
 
@@ -169,7 +193,7 @@ impl Shared {
 
     fn parse(metadata: &[u8]) -> io::Result<Shared> {
         let plain_context = DecompressionContext::new(None);
-        let metadata = decompress(metadata, &plain_context)?;
+        let metadata = decompress(metadata, &plain_context, None)?;
         let metadata = metadata.as_slice();
         if metadata.first() != Some(&FORMAT_VERSION) {
             return Err(io::Error::new(
@@ -186,7 +210,7 @@ impl Shared {
         let page_size = try_read_vint(metadata, &mut pos)?;
         let log_len = try_read_vint(metadata, &mut pos)?;
         let directory_block_docs = read_size(metadata, &mut pos)?;
-        if page_size == 0 || usize::try_from(page_size).is_err() || directory_block_docs == 0 {
+        if page_size != PAGE_SIZE as u64 || directory_block_docs == 0 {
             return Err(invalid_data("invalid trace_dedup page or directory size"));
         }
         let fields = read_size(metadata, &mut pos)?;
@@ -356,6 +380,26 @@ impl Shared {
         }
     }
 
+    fn decompress(&self, kind: Kind, compressed: &[u8]) -> io::Result<OwnedBytes> {
+        let limit = match kind {
+            Kind::Log => Some(PAGE_SIZE),
+            Kind::Columnar => Some(4 * (MAX_COLUMNAR_PAGE_DOCS_BYTES + SMALL_DOC)),
+            Kind::Directory => None,
+        };
+        decompress(compressed, self.context(kind), limit)
+    }
+
+    fn load_columnar(&self, page: usize, bytes: &[u8], cursor: &mut PageCursor) -> io::Result<()> {
+        cursor.load(bytes)?;
+        let docs = self.columnar_doc_starts[page + 1] - self.columnar_doc_starts[page];
+        if cursor.rows() != docs as usize {
+            return Err(invalid_data(
+                "trace_dedup columnar page document count mismatch",
+            ));
+        }
+        Ok(())
+    }
+
     /// Reads the extents of the `index`-th document of a directory block, and returns the log
     /// pages they touch, sorted.
     fn plan(
@@ -379,6 +423,7 @@ impl Shared {
         let mut pos = 0;
         let mut ranges = Vec::new();
         let mut previous_end = 0u64;
+        let mut document_len = 0usize;
         while pos < recipe.len() {
             let delta = unzigzag(try_read_vint(recipe, &mut pos)?);
             let offset = previous_end
@@ -389,6 +434,10 @@ impl Shared {
                 .checked_add(len as u64)
                 .filter(|&end| len > 0 && end <= self.log_len)
                 .ok_or_else(|| invalid_data("invalid trace_dedup extent length"))?;
+            document_len = document_len
+                .checked_add(len)
+                .filter(|&len| len <= MAX_DOCUMENT_SIZE)
+                .ok_or_else(|| invalid_data("trace_dedup document exceeds its size limit"))?;
             extents.push((offset, len));
             ranges.push((
                 (offset / self.page_size) as usize,
@@ -412,16 +461,21 @@ impl Shared {
         pages: &[usize],
         blocks: &[OwnedBytes],
     ) -> crate::Result<OwnedBytes> {
+        if blocks.len() != pages.len() {
+            return Err(invalid_data("incorrect number of trace_dedup log pages").into());
+        }
         let page_size = self.page_size as usize;
         let piece = |offset: u64, len: usize| {
             let block = pages
                 .binary_search(&((offset / self.page_size) as usize))
                 .ok()
-                .map(|at| &blocks[at]);
+                .and_then(|at| blocks.get(at));
             let start = (offset % self.page_size) as usize;
+            let end = start.checked_add(len);
             block
-                .filter(|block| start + len <= block.len())
-                .map(|block| (block, start..start + len))
+                .zip(end)
+                .filter(|(block, end)| *end <= block.len())
+                .map(|(block, end)| (block, start..end))
                 .ok_or_else(|| {
                     DataCorruption::comment_only(
                         "trace_dedup doc store extent points outside its log page",
@@ -429,15 +483,21 @@ impl Shared {
                 })
         };
         if let [(offset, len)] = *extents {
-            if offset as usize % page_size + len <= page_size {
+            if len <= page_size - (offset % self.page_size) as usize {
                 let (block, range) = piece(offset, len)?;
                 return Ok(block.slice(range));
             }
         }
-        let mut doc = Vec::with_capacity(extents.iter().map(|&(_, len)| len).sum());
+        let len = extents
+            .iter()
+            .try_fold(0usize, |total, &(_, len)| total.checked_add(len))
+            .ok_or_else(|| invalid_data("trace_dedup document length overflow"))?;
+        let mut doc = Vec::new();
+        doc.try_reserve_exact(len)
+            .map_err(|_| invalid_data("cannot allocate trace_dedup document"))?;
         for &(mut offset, mut left) in extents {
             while left > 0 {
-                let take = left.min(page_size - offset as usize % page_size);
+                let take = left.min(page_size - (offset % self.page_size) as usize);
                 let (block, range) = piece(offset, take)?;
                 doc.extend_from_slice(&block[range]);
                 offset += take as u64;
@@ -561,7 +621,8 @@ impl TraceDedupLayout {
 
     /// `compressed` is the bytes of the store file at [`byte_range`](Self::byte_range).
     pub fn decompress(&self, part: TraceDedupPart, compressed: &[u8]) -> io::Result<OwnedBytes> {
-        decompress(compressed, self.shared.context(part.kind().0))
+        self.byte_range(part)?;
+        self.shared.decompress(part.kind().0, compressed)
     }
 
     /// Reads the extents of the `index`-th document of a decompressed directory block.
@@ -583,22 +644,33 @@ impl TraceDedupLayout {
     }
 
     /// Appends the documents at `rows` of a decompressed columnar page to `output`, and returns
-    /// where each of them ends in `output`. `rows` must be ascending.
+    /// where each of them ends in `output`. `rows` must be strictly ascending.
     pub fn append_columnar_documents(
         &self,
         page: &[u8],
         rows: &[usize],
         output: &mut Vec<u8>,
-    ) -> Vec<usize> {
+    ) -> io::Result<Vec<usize>> {
         let mut cursor = PageCursor::default();
-        cursor.load(page);
-        rows.iter()
+        cursor.load(page)?;
+        let start = output.len();
+        let result: io::Result<Vec<_>> = rows
+            .iter()
             .map(|&row| {
-                cursor.skip_to(page, row);
-                cursor.emit_next(page, output);
-                output.len()
+                cursor.skip_to(page, row)?;
+                cursor.emit_next(page, output)?;
+                if output.len() - start >= MAX_COLUMNAR_PAGE_DOCS_BYTES + SMALL_DOC {
+                    return Err(invalid_data(
+                        "trace_dedup columnar output exceeds page limit",
+                    ));
+                }
+                Ok(output.len())
             })
-            .collect()
+            .collect();
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
     }
 }
 
@@ -679,10 +751,10 @@ impl TraceDedupReader {
         let base = self.shared.range(kind, indexes[run.start]).start;
         for at in run {
             let range = self.shared.range(kind, indexes[at]);
-            let block = decompress(
-                &bytes[range.start - base..range.end - base],
-                self.shared.context(kind),
-            )?;
+            let compressed = bytes
+                .get(range.start - base..range.end - base)
+                .ok_or_else(|| invalid_data("truncated trace_dedup block read"))?;
+            let block = self.shared.decompress(kind, compressed)?;
             cache.put(range.start, block.clone());
             blocks[at] = Some(block);
         }
@@ -710,19 +782,20 @@ impl TraceDedupReader {
         Ok(self.fetch(kind, &[index], cache)?.swap_remove(0))
     }
 
-    fn columnar_doc(&self, page: usize, row: usize, bytes: &[u8]) -> OwnedBytes {
+    fn columnar_doc(&self, page: usize, row: usize, bytes: &[u8]) -> io::Result<OwnedBytes> {
         let key = self.shared.range(Kind::Columnar, page).start;
         let mut fresh = (None, PageCursor::default());
         let mut shared = self.cursor.try_lock().ok();
         let (loaded, cursor) = shared.as_deref_mut().unwrap_or(&mut fresh);
-        if *loaded != Some(key) || cursor.next_row() > row {
-            cursor.load(bytes);
-            *loaded = Some(key);
+        let previous = loaded.take();
+        if previous != Some(key) || cursor.next_row() > row {
+            self.shared.load_columnar(page, bytes, cursor)?;
         }
-        cursor.skip_to(bytes, row);
+        cursor.skip_to(bytes, row)?;
         let mut doc = Vec::new();
-        cursor.emit_next(bytes, &mut doc);
-        OwnedBytes::new(doc)
+        cursor.emit_next(bytes, &mut doc)?;
+        *loaded = Some(key);
+        Ok(OwnedBytes::new(doc))
     }
 
     pub(in crate::store) fn get(
@@ -733,7 +806,7 @@ impl TraceDedupReader {
         match self.shared.locate(doc)? {
             Location::Columnar { page, row } => {
                 let bytes = self.fetch_one(Kind::Columnar, page, cache)?;
-                Ok(self.columnar_doc(page, row, &bytes))
+                Ok(self.columnar_doc(page, row, &bytes)?)
             }
             Location::Extents { block, index } => self.extents_doc(block, index, cache),
         }
@@ -774,15 +847,18 @@ impl TraceDedupReader {
             .map(move |doc| {
                 let bytes = match self.shared.locate(doc)? {
                     Location::Columnar { page: index, row } => {
-                        if page.as_ref().map(|(loaded, _)| *loaded) != Some(index) {
-                            let bytes = self.fetch_one(Kind::Columnar, index, &NoCache)?;
-                            cursor.load(&bytes);
-                            page = Some((index, bytes));
-                        }
-                        let (_, bytes) = page.as_ref().unwrap();
-                        cursor.skip_to(bytes, row);
+                        let bytes = match page.take() {
+                            Some((loaded, bytes)) if loaded == index => bytes,
+                            _ => {
+                                let bytes = self.fetch_one(Kind::Columnar, index, &NoCache)?;
+                                self.shared.load_columnar(index, &bytes, &mut cursor)?;
+                                bytes
+                            }
+                        };
+                        cursor.skip_to(&bytes, row)?;
                         let mut doc = Vec::with_capacity(previous_len);
-                        cursor.emit_next(bytes, &mut doc);
+                        cursor.emit_next(&bytes, &mut doc)?;
+                        page = Some((index, bytes));
                         previous_len = doc.len();
                         OwnedBytes::new(doc)
                     }
@@ -819,12 +895,18 @@ impl TraceDedupReader {
                     None => {
                         let bytes = self.fetch_one(Kind::Columnar, page, &NoCache)?;
                         let mut cursor = PageCursor::default();
-                        cursor.load(&bytes);
+                        self.shared.load_columnar(page, &bytes, &mut cursor)?;
                         let mut decoded = Vec::new();
-                        let mut starts = Vec::with_capacity(4 * (docs + 1));
+                        let mut starts = Vec::new();
                         for _ in 0..docs {
                             starts.extend_from_slice(&(decoded.len() as u32).to_le_bytes());
-                            cursor.emit_next(&bytes, &mut decoded);
+                            cursor.emit_next(&bytes, &mut decoded)?;
+                            if decoded.len() >= MAX_COLUMNAR_PAGE_DOCS_BYTES + SMALL_DOC {
+                                return Err(invalid_data(
+                                    "trace_dedup columnar output exceeds page limit",
+                                )
+                                .into());
+                            }
                         }
                         starts.extend_from_slice(&(decoded.len() as u32).to_le_bytes());
                         decoded.extend_from_slice(&starts);
@@ -898,7 +980,7 @@ impl TraceDedupReader {
                     .fetch_async(Kind::Columnar, &[page], cache)
                     .await?
                     .swap_remove(0);
-                Ok(self.columnar_doc(page, row, &bytes))
+                Ok(self.columnar_doc(page, row, &bytes)?)
             }
             Location::Extents { block, index } => {
                 let directory = self

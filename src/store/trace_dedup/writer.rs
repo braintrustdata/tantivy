@@ -15,7 +15,8 @@ use super::reader::{ScanCache, TraceDedupReader};
 use super::spill::{read_exact_at, TempFileScratch};
 use super::{
     write_vint, zigzag, DIRECTORY_BLOCK_DOCS, DIRECTORY_COMPRESSION_LEVEL, FORMAT_VERSION,
-    MAX_COLUMNAR_PAGE_DOCS_BYTES, MAX_COLUMNAR_VALUE, MAX_DICTIONARY, PAGE_SIZE, SMALL_DOC,
+    MAX_COLUMNAR_PAGE_DOCS_BYTES, MAX_COLUMNAR_VALUE, MAX_DICTIONARY, MAX_DOCUMENT_SIZE, PAGE_SIZE,
+    SMALL_DOC,
 };
 use crate::directory::WritePtr;
 use crate::fastfield::AliveBitSet;
@@ -175,7 +176,7 @@ impl<'a> Unsorted<'a> {
     /// Takes a document, which is buffered unless `read_again` says which store to read it
     /// from, and under which id.
     fn push(&mut self, id: DocId, doc: &[u8], read_again: Option<(u32, DocId)>) -> io::Result<()> {
-        if doc.len() > i32::MAX as usize {
+        if doc.len() > MAX_DOCUMENT_SIZE {
             return Err(invalid_input(
                 "document too large for the trace_dedup doc store",
             ));
@@ -410,7 +411,7 @@ impl TraceDedupWriter {
     }
 
     fn check_fits(&self, doc: &[u8]) -> io::Result<()> {
-        if doc.len() > i32::MAX as usize || self.ids.len() >= u32::MAX as usize {
+        if doc.len() > MAX_DOCUMENT_SIZE || self.ids.len() >= u32::MAX as usize {
             return Err(invalid_input(
                 "document or segment too large for the trace_dedup doc store",
             ));

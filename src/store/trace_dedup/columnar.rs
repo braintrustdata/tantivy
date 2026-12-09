@@ -15,13 +15,18 @@
 //! column payloads
 //! ```
 
+use std::io;
+use std::ops::Range;
+
 #[cfg(feature = "mmap")]
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "mmap")]
 use super::doc_layout::Leaf;
-use super::doc_layout::{cell_width, leaf_kind, DELTA8, VAR};
-use super::{read_vint, write_vint};
+use super::doc_layout::{cell_width, leaf_kind, DELTA8, MAX_DEPTH, RAW16, VAR};
+use super::{
+    invalid_data, read_size, take_slice, try_read_vint, write_vint, MAX_COLUMNAR_VALUE, SMALL_DOC,
+};
 use crate::schema::document::type_codes;
 
 const PLAIN: u8 = 0;
@@ -249,72 +254,116 @@ struct Skeleton {
     columns: usize,
 }
 
+struct ColumnPayload {
+    mode: u8,
+    kind: u8,
+    range: Range<usize>,
+}
+
+impl ColumnPayload {
+    fn bytes<'a>(&self, page: &'a [u8]) -> io::Result<&'a [u8]> {
+        page.get(self.range.clone()).ok_or_else(bad_page)
+    }
+}
+
+fn bad_page() -> io::Error {
+    invalid_data("invalid trace_dedup columnar page")
+}
+
 /// Decodes the documents of a page in order. Each column keeps a position, so producing the
 /// next document costs only that document. Reaching a later document walks the values in
 /// between without copying them.
 #[derive(Default)]
 pub(super) struct PageCursor {
     next_row: usize,
-    /// Per column: mode and where its payload starts in the page.
-    columns: Vec<(u8, usize)>,
-    kinds: Vec<u8>,
+    columns: Vec<ColumnPayload>,
     skipped: Vec<usize>,
     /// Per column: rows consumed, or the byte position for a plain variable-width column, and
     /// the running value of a delta column.
     state: Vec<(usize, u64)>,
     /// Per dictionary column of variable-width values: where each value starts.
-    dictionary_offsets: Vec<Vec<u32>>,
-    skeleton_columns: Vec<u32>,
+    dictionary_offsets: Vec<Vec<usize>>,
+    skeleton_columns: Vec<usize>,
     skeletons: Vec<Skeleton>,
-    doc_skeletons: Vec<u32>,
+    doc_skeletons: Vec<usize>,
 }
 
 impl PageCursor {
-    pub fn load(&mut self, page: &[u8]) {
+    pub fn load(&mut self, page: &[u8]) -> io::Result<()> {
         let mut pos = 0;
-        let docs = read_vint(page, &mut pos) as usize;
-        let skeletons = read_vint(page, &mut pos) as usize;
-        let columns = read_vint(page, &mut pos) as usize;
+        let docs = read_size(page, &mut pos)?;
+        let skeletons = read_size(page, &mut pos)?;
+        let columns = read_size(page, &mut pos)?;
+        if docs == 0 || skeletons == 0 || skeletons > docs {
+            return Err(bad_page());
+        }
         self.columns.clear();
-        self.kinds.clear();
         let mut payload = 0usize;
         for _ in 0..columns {
-            let (mode, kind) = (page[pos] & 15, page[pos] >> 4);
-            pos += 1;
-            self.columns.push((mode, payload));
-            self.kinds.push(kind);
-            payload += read_vint(page, &mut pos) as usize;
+            let type_byte = take_slice(page, &mut pos, 1)?[0];
+            let (mode, kind) = (type_byte & 15, type_byte >> 4);
+            let len = read_size(page, &mut pos)?;
+            let end = payload.checked_add(len).filter(|&end| end <= page.len());
+            let end = end
+                .filter(|_| mode <= DICT16 && kind <= RAW16 && len != 0)
+                .ok_or_else(bad_page)?;
+            self.columns.push(ColumnPayload {
+                mode,
+                kind,
+                range: payload..end,
+            });
+            payload = end;
         }
         self.skeleton_columns.clear();
         self.skeletons.clear();
         for _ in 0..skeletons {
-            let len = read_vint(page, &mut pos) as usize;
+            let len = read_size(page, &mut pos)?;
+            if len >= SMALL_DOC {
+                return Err(bad_page());
+            }
             let start = pos;
-            pos += len;
-            let columns = read_vint(page, &mut pos) as usize;
+            take_slice(page, &mut pos, len)?;
+            let count = read_size(page, &mut pos)?;
             let first_column = self.skeleton_columns.len();
-            for _ in 0..columns {
-                self.skeleton_columns.push(read_vint(page, &mut pos) as u32);
+            for _ in 0..count {
+                let column = read_size(page, &mut pos)?;
+                if column >= columns {
+                    return Err(bad_page());
+                }
+                self.skeleton_columns.push(column);
             }
             self.skeletons.push(Skeleton {
                 start,
                 len,
                 first_column,
-                columns,
+                columns: count,
             });
         }
         self.doc_skeletons.clear();
         for _ in 0..docs {
-            self.doc_skeletons.push(read_vint(page, &mut pos) as u32);
+            let skeleton = read_size(page, &mut pos)?;
+            if skeleton >= skeletons {
+                return Err(bad_page());
+            }
+            self.doc_skeletons.push(skeleton);
+        }
+        if payload != page.len() - pos {
+            return Err(bad_page());
         }
         for column in &mut self.columns {
-            column.1 += pos;
+            column.range.start += pos;
+            column.range.end += pos;
         }
         self.state.clear();
         self.state.resize(columns, (0, 0));
         self.dictionary_offsets.iter_mut().for_each(Vec::clear);
         self.dictionary_offsets.resize_with(columns, Vec::new);
         self.next_row = 0;
+        Ok(())
+    }
+
+    pub fn rows(&self) -> usize {
+        self.doc_skeletons.len()
     }
 
     pub fn next_row(&self) -> usize {
@@ -322,16 +371,18 @@ impl PageCursor {
     }
 
     /// Moves forward to document `row` of `page`, which must be the page last passed to `load`.
-    pub fn skip_to(&mut self, page: &[u8], row: usize) {
+    pub fn skip_to(&mut self, page: &[u8], row: usize) -> io::Result<()> {
+        if row >= self.rows() || row < self.next_row {
+            return Err(bad_page());
+        }
         if row == self.next_row {
-            return;
+            return Ok(());
         }
         self.skipped.clear();
         self.skipped.resize(self.skeletons.len(), 0);
         for &skeleton in &self.doc_skeletons[self.next_row..row] {
-            self.skipped[skeleton as usize] += 1;
+            self.skipped[skeleton] += 1;
         }
-        self.next_row = row;
         for (skeleton, &rows) in self.skeletons.iter().zip(&self.skipped) {
             if rows == 0 {
                 continue;
@@ -339,177 +390,206 @@ impl PageCursor {
             for &column in &self.skeleton_columns
                 [skeleton.first_column..skeleton.first_column + skeleton.columns]
             {
-                let (mode, start) = self.columns[column as usize];
-                let state = &mut self.state[column as usize];
-                match (mode, self.kinds[column as usize]) {
+                let payload = &self.columns[column];
+                let state = &mut self.state[column];
+                match (payload.mode, payload.kind) {
                     (CONST, _) => {}
                     (PLAIN, VAR) => {
-                        let mut at = if state.0 == 0 { start } else { state.0 };
+                        let bytes = payload.bytes(page)?;
                         for _ in 0..rows {
-                            let len = read_vint(page, &mut at) as usize;
-                            at += len;
+                            take_cell(bytes, &mut state.0, VAR)?;
                         }
-                        state.0 = at;
                     }
                     (PLAIN, DELTA8) => {
-                        for delta in
-                            page[start + 8 * state.0..start + 8 * (state.0 + rows)].chunks_exact(8)
-                        {
+                        let bytes = payload.bytes(page)?;
+                        let end = state
+                            .0
+                            .checked_add(rows)
+                            .filter(|&end| end <= bytes.len() / 8)
+                            .ok_or_else(bad_page)?;
+                        for delta in bytes[8 * state.0..8 * end].chunks_exact(8) {
                             state.1 = state
                                 .1
                                 .wrapping_add(u64::from_le_bytes(delta.try_into().unwrap()));
                         }
-                        state.0 += rows;
+                        state.0 = end;
                     }
-                    _ => state.0 += rows,
+                    _ => state.0 = state.0.checked_add(rows).ok_or_else(bad_page)?,
                 }
             }
         }
+        self.next_row = row;
+        Ok(())
     }
 
     /// Appends the next document of `page`, which must be the page last passed to `load`.
-    pub fn emit_next(&mut self, page: &[u8], out: &mut Vec<u8>) {
-        let skeleton = &self.skeletons[self.doc_skeletons[self.next_row] as usize];
-        self.next_row += 1;
+    pub fn emit_next(&mut self, page: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let &id = self.doc_skeletons.get(self.next_row).ok_or_else(bad_page)?;
+        let skeleton = &self.skeletons[id];
         let ids =
             &self.skeleton_columns[skeleton.first_column..skeleton.first_column + skeleton.columns];
-        let skeleton = &page[skeleton.start..skeleton.start + skeleton.len];
+        let skeleton = page
+            .get(skeleton.start..skeleton.start + skeleton.len)
+            .ok_or_else(bad_page)?;
         let mut row = Row {
             page,
             columns: &self.columns,
             state: &mut self.state,
             dictionary_offsets: &mut self.dictionary_offsets,
             ids,
-            next: 0,
+            output_start: out.len(),
         };
         let mut pos = 0;
-        let fields = copy_vint(skeleton, &mut pos, out);
+        let fields = copy_vint(skeleton, &mut pos, out)?;
         for _ in 0..fields {
-            out.extend_from_slice(&skeleton[pos..pos + 4]);
-            pos += 4;
-            row.value(skeleton, &mut pos, out);
+            out.extend_from_slice(take_slice(skeleton, &mut pos, 4)?);
+            row.value(skeleton, &mut pos, 0, out)?;
         }
+        if pos != skeleton.len() || !row.ids.is_empty() || out.len() - row.output_start >= SMALL_DOC
+        {
+            return Err(bad_page());
+        }
+        self.next_row += 1;
+        Ok(())
     }
 }
 
-fn copy_vint(src: &[u8], pos: &mut usize, out: &mut Vec<u8>) -> u64 {
+fn copy_vint(src: &[u8], pos: &mut usize, out: &mut Vec<u8>) -> io::Result<u64> {
     let start = *pos;
-    let value = read_vint(src, pos);
+    let value = try_read_vint(src, pos)?;
     out.extend_from_slice(&src[start..*pos]);
-    value
+    Ok(value)
+}
+
+fn take_cell<'a>(bytes: &'a [u8], pos: &mut usize, kind: u8) -> io::Result<&'a [u8]> {
+    let len = if kind == VAR {
+        let len = read_size(bytes, pos)?;
+        if len > MAX_COLUMNAR_VALUE as usize {
+            return Err(bad_page());
+        }
+        len
+    } else {
+        cell_width(kind)
+    };
+    take_slice(bytes, pos, len)
 }
 
 struct Row<'a> {
     page: &'a [u8],
-    columns: &'a [(u8, usize)],
+    columns: &'a [ColumnPayload],
     state: &'a mut [(usize, u64)],
-    dictionary_offsets: &'a mut [Vec<u32>],
-    ids: &'a [u32],
-    next: usize,
+    dictionary_offsets: &'a mut [Vec<usize>],
+    ids: &'a [usize],
+    output_start: usize,
 }
 
 impl Row<'_> {
-    /// Writes the cell at byte position `at` and returns where it ends.
-    fn cell(&self, kind: u8, at: usize, out: &mut Vec<u8>) -> usize {
-        if kind == VAR {
-            let mut pos = at;
-            let len = read_vint(self.page, &mut pos) as usize;
-            write_vint(out, len as u64);
-            out.extend_from_slice(&self.page[pos..pos + len]);
-            pos + len
-        } else {
-            let width = cell_width(kind);
-            out.extend_from_slice(&self.page[at..at + width]);
-            at + width
-        }
-    }
-
-    fn leaf(&mut self, code: u8, out: &mut Vec<u8>) {
-        let column = self.ids[self.next] as usize;
-        self.next += 1;
-        let (mode, start) = self.columns[column];
-        let kind = leaf_kind(code).expect("skeleton holds a type code that is not a value");
-        match mode {
-            CONST => {
-                self.cell(kind, start, out);
-            }
+    fn leaf(&mut self, code: u8, out: &mut Vec<u8>) -> io::Result<()> {
+        let (&column, rest) = self.ids.split_first().ok_or_else(bad_page)?;
+        self.ids = rest;
+        let payload = &self.columns[column];
+        let kind = leaf_kind(code)
+            .filter(|&kind| kind == payload.kind)
+            .ok_or_else(bad_page)?;
+        let bytes = payload.bytes(self.page)?;
+        let state = &mut self.state[column];
+        let cell = match payload.mode {
+            CONST => take_cell(bytes, &mut 0, kind)?,
             DICT8 | DICT16 => {
-                let mut pos = start;
-                let values = read_vint(self.page, &mut pos) as usize;
-                let rows = read_vint(self.page, &mut pos) as usize;
-                let row = self.state[column].0;
-                self.state[column].0 += 1;
-                let (id, values_start) = if mode == DICT8 {
-                    (self.page[pos + row] as usize, pos + rows)
+                let width = usize::from(payload.mode == DICT16) + 1;
+                let mut pos = 0;
+                let values = read_size(bytes, &mut pos)?;
+                let rows = read_size(bytes, &mut pos)?;
+                if state.0 >= rows || values == 0 || values > 1 << (width * 8) {
+                    return Err(bad_page());
+                }
+                let index = take_slice(
+                    bytes,
+                    &mut pos,
+                    rows.checked_mul(width).ok_or_else(bad_page)?,
+                )?;
+                let at = width * state.0;
+                let id = if width == 1 {
+                    usize::from(index[at])
                 } else {
-                    let at = pos + 2 * row;
-                    (
-                        u16::from_le_bytes([self.page[at], self.page[at + 1]]) as usize,
-                        pos + 2 * rows,
-                    )
+                    usize::from(u16::from_le_bytes(index[at..at + 2].try_into().unwrap()))
                 };
+                if id >= values {
+                    return Err(bad_page());
+                }
+                state.0 += 1;
                 if kind == VAR {
-                    if self.dictionary_offsets[column].is_empty() {
-                        let mut at = values_start;
+                    let offsets = &mut self.dictionary_offsets[column];
+                    if offsets.is_empty() {
                         for _ in 0..values {
-                            self.dictionary_offsets[column].push(at as u32);
-                            let len = read_vint(self.page, &mut at) as usize;
-                            at += len;
+                            offsets.push(pos);
+                            take_cell(bytes, &mut pos, kind)?;
                         }
                     }
-                    self.cell(kind, self.dictionary_offsets[column][id] as usize, out);
+                    pos = offsets[id];
                 } else {
-                    self.cell(kind, values_start + cell_width(kind) * id, out);
+                    pos += cell_width(kind) * id;
                 }
+                take_cell(bytes, &mut pos, kind)?
             }
-            _ if kind == DELTA8 => {
-                let (row, previous) = self.state[column];
-                let at = start + 8 * row;
-                let delta = u64::from_le_bytes(self.page[at..at + 8].try_into().unwrap());
-                let value = previous.wrapping_add(delta);
-                self.state[column] = (row + 1, value);
-                out.extend_from_slice(&value.to_le_bytes());
+            PLAIN if kind == VAR => take_cell(bytes, &mut state.0, kind)?,
+            PLAIN => {
+                let mut pos = state.0.checked_mul(cell_width(kind)).ok_or_else(bad_page)?;
+                let cell = take_cell(bytes, &mut pos, kind)?;
+                state.0 += 1;
+                if kind == DELTA8 {
+                    state.1 = state
+                        .1
+                        .wrapping_add(u64::from_le_bytes(cell.try_into().unwrap()));
+                    out.extend_from_slice(&state.1.to_le_bytes());
+                    return Ok(());
+                }
+                cell
             }
-            _ if kind == VAR => {
-                let at = match self.state[column].0 {
-                    0 => start,
-                    at => at,
-                };
-                self.state[column].0 = self.cell(kind, at, out);
-            }
-            _ => {
-                let row = self.state[column].0;
-                self.state[column].0 += 1;
-                self.cell(kind, start + cell_width(kind) * row, out);
-            }
+            _ => return Err(bad_page()),
+        };
+        if kind == VAR {
+            write_vint(out, cell.len() as u64);
         }
+        out.extend_from_slice(cell);
+        Ok(())
     }
 
-    fn value(&mut self, skeleton: &[u8], pos: &mut usize, out: &mut Vec<u8>) {
-        let code = skeleton[*pos];
-        *pos += 1;
+    fn value(
+        &mut self,
+        skeleton: &[u8],
+        pos: &mut usize,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if out.len() - self.output_start >= SMALL_DOC {
+            return Err(bad_page());
+        }
+        let code = take_slice(skeleton, pos, 1)?[0];
         out.push(code);
         match code {
             type_codes::NULL_CODE => {}
-            type_codes::ARRAY_CODE => {
-                for _ in 0..copy_vint(skeleton, pos, out) {
-                    self.value(skeleton, pos, out);
+            type_codes::ARRAY_CODE | type_codes::OBJECT_CODE => {
+                if depth == MAX_DEPTH {
+                    return Err(bad_page());
                 }
-            }
-            type_codes::OBJECT_CODE => {
-                for index in 0..copy_vint(skeleton, pos, out) {
-                    if index % 2 == 1 {
-                        self.value(skeleton, pos, out);
-                        continue;
+                for index in 0..copy_vint(skeleton, pos, out)? {
+                    if code == type_codes::OBJECT_CODE && index % 2 == 0 {
+                        let key = take_slice(skeleton, pos, 1)?[0];
+                        if key != type_codes::TEXT_CODE {
+                            return Err(bad_page());
+                        }
+                        out.push(key);
+                        let len = usize::try_from(copy_vint(skeleton, pos, out)?)
+                            .map_err(|_| bad_page())?;
+                        out.extend_from_slice(take_slice(skeleton, pos, len)?);
+                    } else {
+                        self.value(skeleton, pos, depth + 1, out)?;
                     }
-                    out.push(skeleton[*pos]);
-                    *pos += 1;
-                    let len = copy_vint(skeleton, pos, out) as usize;
-                    out.extend_from_slice(&skeleton[*pos..*pos + len]);
-                    *pos += len;
                 }
             }
-            _ => self.leaf(code, out),
+            _ => self.leaf(code, out)?,
         }
+        Ok(())
     }
 }

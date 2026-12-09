@@ -4,7 +4,7 @@ use common::HasLen;
 
 use super::columnar::{PageBuilder, PageCursor};
 use super::doc_layout::{append_sort_key, split_doc};
-use super::{read_vint, TraceDedupWriter};
+use super::{try_read_vint, TraceDedupWriter};
 use crate::directory::{Directory, FileSlice, RamDirectory};
 use crate::fastfield::AliveBitSet;
 use crate::indexer::NoMergePolicy;
@@ -283,7 +283,9 @@ fn layout_reads_documents_for_a_caller_that_does_its_own_io() {
                 let page = part(TraceDedupPart::ColumnarPage(page));
                 let rows = if row == 0 { vec![0] } else { vec![0, row] };
                 let mut output = Vec::new();
-                let ends = layout.append_columnar_documents(&page, &rows, &mut output);
+                let ends = layout
+                    .append_columnar_documents(&page, &rows, &mut output)
+                    .unwrap();
                 output[if row == 0 { 0 } else { ends[0] }..].to_vec()
             }
             TraceDedupLocation::Extents { block, index } => {
@@ -534,13 +536,13 @@ fn columnar_pages_use_every_column_encoding() {
     let page = builder.finish();
 
     let mut pos = 0;
-    read_vint(&page, &mut pos);
-    read_vint(&page, &mut pos);
+    try_read_vint(&page, &mut pos).unwrap();
+    try_read_vint(&page, &mut pos).unwrap();
     let mut modes = Vec::new();
-    for _ in 0..read_vint(&page, &mut pos) {
+    for _ in 0..try_read_vint(&page, &mut pos).unwrap() {
         modes.push(page[pos] & 15);
         pos += 1;
-        read_vint(&page, &mut pos);
+        try_read_vint(&page, &mut pos).unwrap();
     }
     modes.sort_unstable();
     modes.dedup();
@@ -737,7 +739,9 @@ fn layout_rejects_invalid_metadata_and_directory() {
     let metadata = [
         super::FORMAT_VERSION,
         130,
-        129,
+        0,
+        0,
+        132,
         129,
         160,
         128,
@@ -756,10 +760,10 @@ fn layout_rejects_invalid_metadata_and_directory() {
         assert!(TraceDedupLayout::open(&compressed).is_err(), "prefix {end}");
     }
     for positions in [[128, 129], [132, 128]] {
-        let mut invalid = metadata[..11].to_vec();
+        let mut invalid = metadata[..13].to_vec();
         invalid.push(1);
         invalid.extend(positions);
-        invalid.extend(&metadata[12..]);
+        invalid.extend(&metadata[14..]);
         compress(&invalid, &mut compressed, &mut compressor).unwrap();
         assert!(TraceDedupLayout::open(&compressed).is_err());
     }
@@ -784,4 +788,38 @@ fn layout_rejects_invalid_metadata_and_directory() {
         layout.extents(&[130, 128, 129], 0).unwrap().log_pages(),
         &[0]
     );
+}
+
+#[test]
+fn layout_rejects_bad_columnar_pages_and_preserves_output() {
+    let file = write_file(&[], vec![]);
+    let (footer, body) = DocStoreFooter::extract_footer(file).unwrap();
+    let (_, metadata) = body.split(footer.offset as usize);
+    let layout = TraceDedupLayout::open(&metadata.read_bytes().unwrap()).unwrap();
+
+    // One document with no fields, from one skeleton with no columns.
+    let page = [129, 129, 128, 129, 128, 128, 128];
+    let mut output = vec![42];
+    for end in 0..page.len() {
+        assert!(layout
+            .append_columnar_documents(&page[..end], &[0], &mut output)
+            .is_err());
+        assert_eq!(output, [42]);
+    }
+    let mut bad_skeleton = page;
+    bad_skeleton[4] = 129;
+    assert!(layout
+        .append_columnar_documents(&bad_skeleton, &[0], &mut output)
+        .is_err());
+    assert!(layout
+        .append_columnar_documents(&page, &[0, 0], &mut output)
+        .is_err());
+    assert_eq!(output, [42]);
+    assert_eq!(
+        layout
+            .append_columnar_documents(&page, &[0], &mut output)
+            .unwrap(),
+        [2]
+    );
+    assert_eq!(output, [42, 128]);
 }

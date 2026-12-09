@@ -48,7 +48,6 @@ pub use self::reader::{TraceDedupExtents, TraceDedupLayout, TraceDedupLocation, 
 pub(crate) use self::writer::TraceDedupWriter;
 
 /// Uncompressed size of a log page, and the target size of a columnar page.
-#[cfg(feature = "mmap")]
 const PAGE_SIZE: usize = 64 << 10;
 
 /// Documents per directory block.
@@ -64,17 +63,14 @@ const MIN_PAGE_USE: usize = 4096;
 const MIN_MATCH: usize = 256;
 
 /// Documents at least this large always go to the extent log.
-#[cfg(feature = "mmap")]
 const SMALL_DOC: usize = 8192;
 
 /// Documents with a value longer than this go to the extent log, where a later document that
 /// repeats the value can reference it.
-#[cfg(feature = "mmap")]
 const MAX_COLUMNAR_VALUE: u32 = 1024;
 
 /// A columnar page is closed once the documents in it add up to this many bytes, however
 /// small it is. Reading one document decodes the documents before it in its page.
-#[cfg(feature = "mmap")]
 const MAX_COLUMNAR_PAGE_DOCS_BYTES: usize = 16 * PAGE_SIZE;
 
 /// Upper bound for each of the two dictionaries.
@@ -83,6 +79,8 @@ const MAX_DICTIONARY: usize = 1 << 20;
 /// Higher levels make the directory under 3% smaller and take many times longer.
 #[cfg(feature = "mmap")]
 const DIRECTORY_COMPRESSION_LEVEL: i32 = 3;
+
+const MAX_DOCUMENT_SIZE: usize = i32::MAX as usize;
 
 const FORMAT_VERSION: u8 = 1;
 
@@ -94,22 +92,6 @@ fn write_vint(out: &mut Vec<u8>, mut value: u64) {
         value >>= 7;
     }
     out.push(value as u8 | 128);
-}
-
-/// Reads a vint from bytes this module wrote. Panics on truncated input; pages and metadata
-/// carry a checksum, so corruption is reported when they are decompressed.
-fn read_vint(bytes: &[u8], pos: &mut usize) -> u64 {
-    let mut result = 0u64;
-    let mut shift = 0;
-    loop {
-        let byte = bytes[*pos];
-        *pos += 1;
-        result |= u64::from(byte & 127) << shift;
-        if byte >= 128 {
-            return result;
-        }
-        shift += 7;
-    }
 }
 
 fn invalid_data(message: &'static str) -> std::io::Error {

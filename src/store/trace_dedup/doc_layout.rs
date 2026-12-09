@@ -7,8 +7,7 @@
 use super::hash64;
 use crate::schema::document::type_codes;
 
-#[cfg(feature = "mmap")]
-const MAX_DEPTH: usize = 64;
+pub(super) const MAX_DEPTH: usize = 64;
 
 /// Variable-length value: text, facet or bytes.
 pub(super) const VAR: u8 = 0;
@@ -44,20 +43,7 @@ pub(super) fn cell_width(kind: u8) -> usize {
 
 #[cfg(feature = "mmap")]
 fn checked_vint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let byte = *bytes.get(*pos)?;
-        *pos += 1;
-        result |= u64::from(byte & 127) << shift;
-        if byte >= 128 {
-            return Some(result);
-        }
-        shift += 7;
-        if shift > 63 {
-            return None;
-        }
-    }
+    super::try_read_vint(bytes, pos).ok()
 }
 
 #[cfg(feature = "mmap")]
