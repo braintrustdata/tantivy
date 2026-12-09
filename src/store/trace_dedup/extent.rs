@@ -15,7 +15,7 @@ use std::ops::RangeInclusive;
 
 use rustc_hash::FxHashMap;
 
-use super::spill::{ChunkedBuffer, Spill};
+use super::spill::{MappedLog, Spill};
 use super::{gear_table, hash64, MIN_MATCH, MIN_PAGE_USE, PAGE_SIZE};
 
 /// Bytes hashed to decide whether a position is an anchor, and fingerprinted to look it up.
@@ -139,7 +139,7 @@ const MAX_RESTORED_ENTRIES: usize = 1 << 20;
 pub(super) type RestoredPieces = FxHashMap<u64, (u64, u32, u32)>;
 
 pub(super) struct ExtentWriter {
-    log: ChunkedBuffer,
+    log: MappedLog,
     /// Where each document starts in the concatenation of every document added, plus the
     /// total length.
     doc_starts: Vec<u64>,
@@ -162,7 +162,7 @@ pub(super) struct ExtentWriter {
 impl ExtentWriter {
     pub fn new(spill: Spill) -> Self {
         ExtentWriter {
-            log: ChunkedBuffer::new(spill),
+            log: MappedLog::new(spill),
             doc_starts: vec![0],
             anchors: FxHashMap::default(),
             gear: gear_table(),
@@ -522,7 +522,7 @@ impl ExtentWriter {
         Ok(())
     }
 
-    pub fn finish(self) -> (ChunkedBuffer, Recipes, RestoredPieces) {
+    pub fn finish(self) -> (MappedLog, Recipes, RestoredPieces) {
         (self.log, self.recipes, self.restored)
     }
 }
@@ -531,7 +531,7 @@ impl ExtentWriter {
 /// copies of this content then compress to almost nothing.
 pub(super) fn restored_dictionary(
     restored: &RestoredPieces,
-    log: &ChunkedBuffer,
+    log: &MappedLog,
     budget: usize,
 ) -> Vec<u8> {
     let mut pieces: Vec<(u64, u32, u32)> = restored

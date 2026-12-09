@@ -106,40 +106,29 @@ impl Deref for Frozen {
     }
 }
 
-/// Size of the pieces a [`ChunkedBuffer`] is made of. A multiple of the store's page size, so
-/// that no page straddles two chunks. Tests use one page, so that they cross chunks.
 const CHUNK: usize = if cfg!(test) { 64 << 10 } else { 16 << 20 };
 
-enum Chunk {
-    Memory(Vec<u8>),
+pub(super) struct MappedLog {
     #[cfg(feature = "mmap")]
-    Mapped(memmap2::MmapMut),
-}
-
-/// Scratch space that can be read at any offset while it grows. Chunks are kept in memory up
-/// to the spill limit, and later ones are mapped from an unnamed temporary file. Builds without
-/// the `mmap` feature keep everything in memory.
-pub(super) struct ChunkedBuffer {
-    chunks: Vec<Chunk>,
+    chunks: Vec<memmap2::MmapMut>,
+    #[cfg(not(feature = "mmap"))]
+    chunks: Vec<Vec<u8>>,
     len: u64,
-    #[cfg_attr(not(feature = "mmap"), allow(dead_code))]
+    #[cfg(feature = "mmap")]
     spill: Spill,
     #[cfg(feature = "mmap")]
     file: Option<std::fs::File>,
-    #[cfg(feature = "mmap")]
-    mapped_chunks: u64,
 }
 
-impl ChunkedBuffer {
-    pub fn new(spill: Spill) -> Self {
-        ChunkedBuffer {
+impl MappedLog {
+    pub fn new(_spill: Spill) -> Self {
+        Self {
             chunks: Vec::new(),
             len: 0,
-            spill,
+            #[cfg(feature = "mmap")]
+            spill: _spill,
             #[cfg(feature = "mmap")]
             file: None,
-            #[cfg(feature = "mmap")]
-            mapped_chunks: 0,
         }
     }
 
@@ -147,42 +136,41 @@ impl ChunkedBuffer {
         self.len
     }
 
-    fn new_chunk(&mut self) -> io::Result<Chunk> {
-        #[cfg(feature = "mmap")]
-        if (self.chunks.len() + 1) * CHUNK > self.spill.limit {
-            let file = match &self.file {
-                Some(file) => file,
-                None => self.file.insert(self.spill.file()?),
-            };
-            let offset = self.mapped_chunks * CHUNK as u64;
-            file.set_len(offset + CHUNK as u64)?;
-            self.mapped_chunks += 1;
-            // The file is unnamed and owned by this process, so nothing else can change it
-            // while it is mapped.
-            let map = unsafe {
-                memmap2::MmapOptions::new()
-                    .offset(offset)
-                    .len(CHUNK)
-                    .map_mut(file)?
-            };
-            return Ok(Chunk::Mapped(map));
-        }
-        Ok(Chunk::Memory(Vec::new()))
+    #[cfg(feature = "mmap")]
+    fn extend(&mut self) -> io::Result<()> {
+        let file = match &self.file {
+            Some(file) => file,
+            None => self.file.insert(self.spill.file()?),
+        };
+        let offset = self.len;
+        file.set_len(offset + CHUNK as u64)?;
+        // The unnamed file is private to this log. It only grows, and the new range has
+        // no overlap with any existing mapping.
+        let map = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(offset)
+                .len(CHUNK)
+                .map_mut(file)?
+        };
+        self.chunks.push(map);
+        Ok(())
     }
 
     pub fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let filled = (self.len % CHUNK as u64) as usize;
             if filled == 0 {
-                let chunk = self.new_chunk()?;
-                self.chunks.push(chunk);
+                #[cfg(feature = "mmap")]
+                self.extend()?;
+                #[cfg(not(feature = "mmap"))]
+                self.chunks.push(Vec::new());
             }
             let take = bytes.len().min(CHUNK - filled);
-            match self.chunks.last_mut().unwrap() {
-                Chunk::Memory(chunk) => chunk.extend_from_slice(&bytes[..take]),
-                #[cfg(feature = "mmap")]
-                Chunk::Mapped(map) => map[filled..filled + take].copy_from_slice(&bytes[..take]),
-            }
+            let chunk = self.chunks.last_mut().unwrap();
+            #[cfg(feature = "mmap")]
+            chunk[filled..filled + take].copy_from_slice(&bytes[..take]);
+            #[cfg(not(feature = "mmap"))]
+            chunk.extend_from_slice(&bytes[..take]);
             self.len += take as u64;
             bytes = &bytes[take..];
         }
@@ -190,14 +178,8 @@ impl ChunkedBuffer {
     }
 
     fn chunk(&self, index: usize) -> &[u8] {
-        match &self.chunks[index] {
-            Chunk::Memory(chunk) => chunk,
-            #[cfg(feature = "mmap")]
-            Chunk::Mapped(map) => {
-                let filled = (self.len - (index * CHUNK) as u64).min(CHUNK as u64);
-                &map[..filled as usize]
-            }
-        }
+        let filled = (self.len - index as u64 * CHUNK as u64).min(CHUNK as u64);
+        &self.chunks[index][..filled as usize]
     }
 
     /// The bytes at `offset`: `len` of them, or fewer if they run into the next chunk.
