@@ -78,7 +78,6 @@ const MAX_COLUMNAR_VALUE: u32 = 1024;
 const MAX_COLUMNAR_PAGE_DOCS_BYTES: usize = 16 * PAGE_SIZE;
 
 /// Upper bound for each of the two dictionaries.
-#[cfg(feature = "mmap")]
 const MAX_DICTIONARY: usize = 1 << 20;
 
 /// Higher levels make the directory under 3% smaller and take many times longer.
@@ -111,6 +110,40 @@ fn read_vint(bytes: &[u8], pos: &mut usize) -> u64 {
         }
         shift += 7;
     }
+}
+
+fn invalid_data(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+fn take_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> std::io::Result<&'a [u8]> {
+    let slice = bytes
+        .get(*pos..)
+        .and_then(|remaining| remaining.get(..len))
+        .ok_or_else(|| invalid_data("truncated trace_dedup data"))?;
+    *pos += len;
+    Ok(slice)
+}
+
+fn try_read_vint(bytes: &[u8], pos: &mut usize) -> std::io::Result<u64> {
+    let mut value = 0;
+    for shift in (0..=63).step_by(7) {
+        let byte = take_slice(bytes, pos, 1)?[0];
+        let payload = byte & 127;
+        if shift == 63 && payload > 1 {
+            break;
+        }
+        value |= u64::from(payload) << shift;
+        if byte >= 128 {
+            return Ok(value);
+        }
+    }
+    Err(invalid_data("overflowing trace_dedup vint"))
+}
+
+fn read_size(bytes: &[u8], pos: &mut usize) -> std::io::Result<usize> {
+    usize::try_from(try_read_vint(bytes, pos)?)
+        .map_err(|_| invalid_data("trace_dedup size does not fit in usize"))
 }
 
 #[cfg(feature = "mmap")]

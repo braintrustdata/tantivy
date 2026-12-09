@@ -269,7 +269,10 @@ fn layout_reads_documents_for_a_caller_that_does_its_own_io() {
     let layout = TraceDedupLayout::open(&metadata.read_bytes().unwrap()).unwrap();
     assert_eq!(layout.num_docs() as usize, docs.len());
     let part = |part| {
-        let compressed = data.slice(layout.byte_range(part)).read_bytes().unwrap();
+        let compressed = data
+            .slice(layout.byte_range(part).unwrap())
+            .read_bytes()
+            .unwrap();
         layout.decompress(part, &compressed).unwrap()
     };
     let mut kinds = [0; 2];
@@ -286,7 +289,7 @@ fn layout_reads_documents_for_a_caller_that_does_its_own_io() {
             TraceDedupLocation::Extents { block, index } => {
                 kinds[1] += 1;
                 let directory = part(TraceDedupPart::DirectoryBlock(block));
-                let extents = layout.extents(&directory, index);
+                let extents = layout.extents(&directory, index).unwrap();
                 let pages: Vec<_> = extents
                     .log_pages()
                     .iter()
@@ -722,4 +725,63 @@ fn index_sorted_merge_preserves_stored_doc_ids() -> crate::Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn layout_rejects_invalid_metadata_and_directory() {
+    use crate::store::compression_zstd_block::{compress, new_compressor};
+
+    let mut compressor = new_compressor(None, None, &Default::default()).unwrap();
+    let mut compressed = Vec::new();
+    // Two extent documents, a one-byte log, and no dictionaries.
+    let metadata = [
+        super::FORMAT_VERSION,
+        130,
+        129,
+        129,
+        160,
+        128,
+        128,
+        129,
+        129,
+        129,
+        129,
+        0,
+        0,
+        128,
+        128,
+    ];
+    for end in 0..metadata.len() {
+        compress(&metadata[..end], &mut compressed, &mut compressor).unwrap();
+        assert!(TraceDedupLayout::open(&compressed).is_err(), "prefix {end}");
+    }
+    for positions in [[128, 129], [132, 128]] {
+        let mut invalid = metadata[..11].to_vec();
+        invalid.push(1);
+        invalid.extend(positions);
+        invalid.extend(&metadata[12..]);
+        compress(&invalid, &mut compressed, &mut compressor).unwrap();
+        assert!(TraceDedupLayout::open(&compressed).is_err());
+    }
+    compress(&metadata, &mut compressed, &mut compressor).unwrap();
+    let layout = TraceDedupLayout::open(&compressed).unwrap();
+    assert!(layout
+        .byte_range(TraceDedupPart::LogPage(usize::MAX))
+        .is_err());
+    for recipe in [
+        &[130, 128][..],
+        &[129, 128],
+        &[130, 129, 129],
+        &[130, 128, 128],
+        &[130, 128, 130],
+    ] {
+        assert!(layout.extents(recipe, 0).is_err());
+    }
+    let mut oversized_vint = vec![0; 9];
+    oversized_vint.push(130);
+    assert!(layout.extents(&oversized_vint, 0).is_err());
+    assert_eq!(
+        layout.extents(&[130, 128, 129], 0).unwrap().log_pages(),
+        &[0]
+    );
 }

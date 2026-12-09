@@ -2,11 +2,13 @@ use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use common::OwnedBytes;
+use common::{HasLen, OwnedBytes};
 use lru::LruCache;
 
 use super::columnar::PageCursor;
-use super::{read_vint, unzigzag, FORMAT_VERSION};
+use super::{
+    invalid_data, read_size, take_slice, try_read_vint, unzigzag, FORMAT_VERSION, MAX_DICTIONARY,
+};
 use crate::directory::FileSlice;
 use crate::error::DataCorruption;
 use crate::fastfield::AliveBitSet;
@@ -85,6 +87,7 @@ impl TraceDedupExtents {
 pub(crate) struct Shared {
     num_docs: u32,
     page_size: u64,
+    log_len: u64,
     directory_block_docs: usize,
     /// Ids of the fields the documents are laid out sorted by.
     #[cfg(feature = "mmap")]
@@ -118,25 +121,45 @@ fn read_offsets(
     metadata: &[u8],
     pos: &mut usize,
     start: u64,
-    mut each: impl FnMut(&mut usize),
-) -> Vec<u64> {
-    let count = read_vint(metadata, pos) as usize;
-    let mut offsets = Vec::with_capacity(count + 1);
-    let mut offset = start;
-    offsets.push(offset);
-    for _ in 0..count {
-        offset += read_vint(metadata, pos);
-        offsets.push(offset);
-        each(pos);
+    mut each: impl FnMut(&mut usize) -> io::Result<()>,
+) -> io::Result<Vec<u64>> {
+    let count = read_size(metadata, pos)?;
+    if count > metadata.len() - *pos {
+        return Err(invalid_data("truncated trace_dedup offset table"));
     }
-    offsets
+    let mut offsets = vec![start];
+    let mut offset = start;
+    for _ in 0..count {
+        let len = try_read_vint(metadata, pos)?;
+        offset = offset
+            .checked_add(len)
+            .filter(|&end| end > offset && usize::try_from(end).is_ok())
+            .ok_or_else(|| invalid_data("invalid trace_dedup block length"))?;
+        offsets.push(offset);
+        each(pos)?;
+    }
+    Ok(offsets)
 }
 
-fn read_dictionary(metadata: &[u8], pos: &mut usize) -> DecompressionContext {
-    let len = read_vint(metadata, pos) as usize;
-    let dictionary = &metadata[*pos..*pos + len];
-    *pos += len;
-    DecompressionContext::new((len > 0).then(|| Arc::from(dictionary)))
+fn read_dictionary(metadata: &[u8], pos: &mut usize) -> io::Result<DecompressionContext> {
+    let len = read_size(metadata, pos)?;
+    if len > MAX_DICTIONARY {
+        return Err(invalid_data(
+            "trace_dedup dictionary exceeds its size limit",
+        ));
+    }
+    let dictionary = take_slice(metadata, pos, len)?;
+    Ok(DecompressionContext::new(
+        (len > 0).then(|| Arc::from(dictionary)),
+    ))
+}
+
+fn read_flag(metadata: &[u8], pos: &mut usize) -> io::Result<bool> {
+    match take_slice(metadata, pos, 1)?[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid_data("invalid trace_dedup metadata flag")),
+    }
 }
 
 impl Shared {
@@ -158,58 +181,108 @@ impl Shared {
             ));
         }
         let mut pos = 1;
-        let num_docs = read_vint(metadata, &mut pos) as usize;
-        let page_size = read_vint(metadata, &mut pos);
-        let _log_len = read_vint(metadata, &mut pos);
-        let directory_block_docs = read_vint(metadata, &mut pos) as usize;
-        let cluster_fields =
-            (0..read_vint(metadata, &mut pos)).map(|_| read_vint(metadata, &mut pos) as u32);
+        let num_docs = u32::try_from(try_read_vint(metadata, &mut pos)?)
+            .map_err(|_| invalid_data("invalid trace_dedup document count"))?;
+        let page_size = try_read_vint(metadata, &mut pos)?;
+        let log_len = try_read_vint(metadata, &mut pos)?;
+        let directory_block_docs = read_size(metadata, &mut pos)?;
+        if page_size == 0 || usize::try_from(page_size).is_err() || directory_block_docs == 0 {
+            return Err(invalid_data("invalid trace_dedup page or directory size"));
+        }
+        let fields = read_size(metadata, &mut pos)?;
         #[cfg(feature = "mmap")]
-        let cluster_fields = cluster_fields.collect();
-        #[cfg(not(feature = "mmap"))]
-        cluster_fields.for_each(drop);
+        let mut cluster_fields = Vec::new();
+        for _ in 0..fields {
+            let field = u32::try_from(try_read_vint(metadata, &mut pos)?)
+                .map_err(|_| invalid_data("invalid trace_dedup cluster field id"))?;
+            #[cfg(feature = "mmap")]
+            cluster_fields.push(field);
+            #[cfg(not(feature = "mmap"))]
+            let _ = field;
+        }
         let mut columnar_doc_starts = vec![0u32];
         let columnar_offsets = read_offsets(metadata, &mut pos, 0, |pos| {
-            let docs = read_vint(metadata, pos) as u32;
-            columnar_doc_starts.push(columnar_doc_starts.last().unwrap() + docs);
-        });
+            let docs = u32::try_from(try_read_vint(metadata, pos)?)
+                .map_err(|_| invalid_data("invalid trace_dedup columnar document count"))?;
+            let total = columnar_doc_starts
+                .last()
+                .unwrap()
+                .checked_add(docs)
+                .filter(|&total| docs > 0 && total <= num_docs)
+                .ok_or_else(|| invalid_data("invalid trace_dedup columnar document count"))?;
+            columnar_doc_starts.push(total);
+            Ok(())
+        })?;
         let log_offsets = read_offsets(
             metadata,
             &mut pos,
             *columnar_offsets.last().unwrap(),
-            |_| {},
-        );
+            |_| Ok(()),
+        )?;
         let directory_offsets =
-            read_offsets(metadata, &mut pos, *log_offsets.last().unwrap(), |_| {});
+            read_offsets(metadata, &mut pos, *log_offsets.last().unwrap(), |_| Ok(()))?;
+        let columnar_docs = *columnar_doc_starts.last().unwrap();
+        let extent_docs = (num_docs - columnar_docs) as usize;
+        if extent_docs.div_ceil(directory_block_docs) != directory_offsets.len() - 1
+            || log_len.div_ceil(page_size) != (log_offsets.len() - 1) as u64
+        {
+            return Err(invalid_data(
+                "invalid trace_dedup log or directory block count",
+            ));
+        }
         let mut positions = Vec::new();
-        pos += 1;
-        if metadata[pos - 1] != 0 {
-            positions.reserve_exact(num_docs);
+        if read_flag(metadata, &mut pos)? {
+            let count = num_docs as usize;
+            if count > metadata.len() - pos {
+                return Err(invalid_data("truncated trace_dedup position map"));
+            }
+            let mut seen = vec![false; count];
             let mut previous = -1i64;
-            for _ in 0..num_docs {
-                previous += unzigzag(read_vint(metadata, &mut pos)) + 1;
+            positions.reserve_exact(count);
+            for _ in 0..count {
+                let delta = unzigzag(try_read_vint(metadata, &mut pos)?);
+                previous = (previous + 1)
+                    .checked_add(delta)
+                    .filter(|&position| (0..i64::from(num_docs)).contains(&position))
+                    .ok_or_else(|| invalid_data("invalid trace_dedup layout position"))?;
+                if std::mem::replace(&mut seen[previous as usize], true) {
+                    return Err(invalid_data("duplicate trace_dedup layout position"));
+                }
                 positions.push(previous as u32);
             }
         }
         let mut columnar = Vec::new();
         let mut columnar_rank = Vec::new();
-        pos += 1;
-        if metadata[pos - 1] != 0 {
-            let words = num_docs.div_ceil(64);
-            let mut rank = 0u32;
-            for word in metadata[pos..pos + 8 * words].chunks_exact(8) {
+        let mut rank = 0u64;
+        if read_flag(metadata, &mut pos)? {
+            let count = (num_docs as usize).div_ceil(64);
+            for (index, word) in take_slice(metadata, &mut pos, 8 * count)?
+                .chunks_exact(8)
+                .enumerate()
+            {
                 let word = u64::from_le_bytes(word.try_into().unwrap());
+                if index + 1 == count && num_docs % 64 != 0 && word >> (num_docs % 64) != 0 {
+                    return Err(invalid_data(
+                        "trace_dedup columnar bitmap has unused bits set",
+                    ));
+                }
                 columnar.push(word);
-                columnar_rank.push(rank);
-                rank += word.count_ones();
+                columnar_rank.push(rank as u32);
+                rank += u64::from(word.count_ones());
             }
-            pos += 8 * words;
         }
-        let columnar_context = read_dictionary(metadata, &mut pos);
-        let log_context = read_dictionary(metadata, &mut pos);
+        if rank != u64::from(columnar_docs) {
+            return Err(invalid_data("trace_dedup columnar bitmap count mismatch"));
+        }
+        let columnar_context = read_dictionary(metadata, &mut pos)?;
+        let log_context = read_dictionary(metadata, &mut pos)?;
+        if pos != metadata.len() {
+            return Err(invalid_data("trailing trace_dedup metadata"));
+        }
         Ok(Shared {
-            num_docs: num_docs as u32,
+            num_docs,
             page_size,
+            log_len,
             directory_block_docs,
             #[cfg(feature = "mmap")]
             cluster_fields,
@@ -262,12 +335,16 @@ impl Shared {
         })
     }
 
-    fn range(&self, kind: Kind, index: usize) -> Range<usize> {
-        let offsets = match kind {
+    fn offsets(&self, kind: Kind) -> &[u64] {
+        match kind {
             Kind::Columnar => &self.columnar_offsets,
             Kind::Log => &self.log_offsets,
             Kind::Directory => &self.directory_offsets,
-        };
+        }
+    }
+
+    fn range(&self, kind: Kind, index: usize) -> Range<usize> {
+        let offsets = self.offsets(kind);
         offsets[index] as usize..offsets[index + 1] as usize
     }
 
@@ -281,29 +358,51 @@ impl Shared {
 
     /// Reads the extents of the `index`-th document of a directory block, and returns the log
     /// pages they touch, sorted.
-    fn plan(&self, directory: &[u8], index: usize, extents: &mut Vec<(u64, usize)>) -> Vec<usize> {
+    fn plan(
+        &self,
+        directory: &[u8],
+        index: usize,
+        extents: &mut Vec<(u64, usize)>,
+    ) -> io::Result<Vec<usize>> {
+        if index >= self.directory_block_docs {
+            return Err(invalid_data(
+                "trace_dedup document is outside the directory block",
+            ));
+        }
         let mut pos = 0;
         for _ in 0..index {
-            let len = read_vint(directory, &mut pos) as usize;
-            pos += len;
+            let len = read_size(directory, &mut pos)?;
+            take_slice(directory, &mut pos, len)?;
         }
-        let len = read_vint(directory, &mut pos) as usize;
-        let end = pos + len;
+        let len = read_size(directory, &mut pos)?;
+        let recipe = take_slice(directory, &mut pos, len)?;
+        let mut pos = 0;
+        let mut ranges = Vec::new();
+        let mut previous_end = 0u64;
+        while pos < recipe.len() {
+            let delta = unzigzag(try_read_vint(recipe, &mut pos)?);
+            let offset = previous_end
+                .checked_add_signed(delta)
+                .ok_or_else(|| invalid_data("invalid trace_dedup extent offset"))?;
+            let len = read_size(recipe, &mut pos)?;
+            previous_end = offset
+                .checked_add(len as u64)
+                .filter(|&end| len > 0 && end <= self.log_len)
+                .ok_or_else(|| invalid_data("invalid trace_dedup extent length"))?;
+            extents.push((offset, len));
+            ranges.push((
+                (offset / self.page_size) as usize,
+                ((previous_end - 1) / self.page_size) as usize + 1,
+            ));
+        }
+        ranges.sort_unstable();
         let mut pages = Vec::new();
-        let mut previous_end = 0i64;
-        while pos < end {
-            let offset = previous_end + unzigzag(read_vint(directory, &mut pos));
-            let len = read_vint(directory, &mut pos);
-            previous_end = offset + len as i64;
-            let offset = offset as u64;
-            extents.push((offset, len as usize));
-            pages.extend(
-                (offset / self.page_size) as usize..=((offset + len - 1) / self.page_size) as usize,
-            );
+        let mut covered = 0;
+        for (start, end) in ranges {
+            pages.extend(start.max(covered)..end);
+            covered = covered.max(end);
         }
-        pages.sort_unstable();
-        pages.dedup();
-        pages
+        Ok(pages)
     }
 
     /// Puts a document together from the log pages `plan` listed.
@@ -452,9 +551,12 @@ impl TraceDedupLayout {
     }
 
     /// Where `part` is in the store file.
-    pub fn byte_range(&self, part: TraceDedupPart) -> Range<usize> {
+    pub fn byte_range(&self, part: TraceDedupPart) -> io::Result<Range<usize>> {
         let (kind, index) = part.kind();
-        self.shared.range(kind, index)
+        if index >= self.shared.offsets(kind).len() - 1 {
+            return Err(invalid_data("trace_dedup part is outside the store"));
+        }
+        Ok(self.shared.range(kind, index))
     }
 
     /// `compressed` is the bytes of the store file at [`byte_range`](Self::byte_range).
@@ -463,10 +565,10 @@ impl TraceDedupLayout {
     }
 
     /// Reads the extents of the `index`-th document of a decompressed directory block.
-    pub fn extents(&self, directory_block: &[u8], index: usize) -> TraceDedupExtents {
+    pub fn extents(&self, directory_block: &[u8], index: usize) -> io::Result<TraceDedupExtents> {
         let mut extents = Vec::new();
-        let pages = self.shared.plan(directory_block, index, &mut extents);
-        TraceDedupExtents { extents, pages }
+        let pages = self.shared.plan(directory_block, index, &mut extents)?;
+        Ok(TraceDedupExtents { extents, pages })
     }
 
     /// Puts a document together. `log_pages` are the decompressed pages
@@ -520,6 +622,11 @@ impl TraceDedupReader {
             Some(slot) => slot.get_or_try_init(open)?.clone(),
             None => open()?,
         };
+        if *shared.directory_offsets.last().unwrap() != data.len() as u64 {
+            return Err(invalid_data(
+                "trace_dedup part lengths do not match the store",
+            ));
+        }
         Ok(TraceDedupReader {
             shared,
             data,
@@ -693,7 +800,7 @@ impl TraceDedupReader {
     ) -> crate::Result<OwnedBytes> {
         let directory = self.fetch_one(Kind::Directory, block, cache)?;
         let mut extents = Vec::new();
-        let pages = self.shared.plan(&directory, index, &mut extents);
+        let pages = self.shared.plan(&directory, index, &mut extents)?;
         let blocks = self.fetch(Kind::Log, &pages, cache)?;
         self.shared.assemble(&extents, &pages, &blocks)
     }
@@ -799,7 +906,7 @@ impl TraceDedupReader {
                     .await?
                     .swap_remove(0);
                 let mut extents = Vec::new();
-                let pages = self.shared.plan(&directory, index, &mut extents);
+                let pages = self.shared.plan(&directory, index, &mut extents)?;
                 let blocks = self.fetch_async(Kind::Log, &pages, cache).await?;
                 self.shared.assemble(&extents, &pages, &blocks)
             }
