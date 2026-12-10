@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use common::{HasLen, OwnedBytes};
 use lru::LruCache;
 
+#[cfg(feature = "mmap")]
+use super::columnar::MergeShape;
 use super::columnar::PageCursor;
 use super::{
     invalid_data, read_size, take_slice, try_read_vint, unzigzag, FORMAT_VERSION,
@@ -16,6 +18,13 @@ use crate::fastfield::AliveBitSet;
 use crate::store::reader::BlockCache;
 use crate::store::DecompressionContext;
 use crate::DocId;
+
+#[cfg(feature = "mmap")]
+#[derive(Clone)]
+pub(super) struct MergeDoc {
+    pub bytes: OwnedBytes,
+    pub shape: Option<Arc<MergeShape>>,
+}
 
 /// Decompressed bytes an iteration over the whole store keeps around. Documents are visited in
 /// id order, which is not the order they are laid out in, so pages are revisited.
@@ -830,12 +839,12 @@ impl TraceDedupReader {
     /// Every live document with its id, in the order documents are laid out. Pages are then
     /// read front to back, so this is the cheapest way to read a whole store.
     #[cfg(feature = "mmap")]
-    pub fn iter_in_layout_order<'a>(
+    pub(super) fn iter_in_layout_order<'a>(
         &'a self,
         is_live: impl Fn(DocId) -> bool + 'a,
         cache: &'a ScanCache,
         source: usize,
-    ) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
+    ) -> impl Iterator<Item = crate::Result<(DocId, MergeDoc)>> + 'a {
         let num_docs = self.shared.num_docs;
         let mut doc_at = vec![0u32; self.shared.positions.len()];
         for (doc, &position) in self.shared.positions.iter().enumerate() {
@@ -861,12 +870,18 @@ impl TraceDedupReader {
                         };
                         cursor.skip_to(&bytes, row)?;
                         let mut doc = Vec::with_capacity(previous_len);
-                        cursor.emit_next(&bytes, &mut doc)?;
+                        let shape = cursor.emit_merge_row(&bytes, &mut doc)?;
                         page = Some((index, bytes));
                         previous_len = doc.len();
-                        OwnedBytes::new(doc)
+                        MergeDoc {
+                            bytes: OwnedBytes::new(doc),
+                            shape: Some(shape),
+                        }
                     }
-                    Location::Extents { block, index } => self.extents_doc(block, index, &cache)?,
+                    Location::Extents { block, index } => MergeDoc {
+                        bytes: self.extents_doc(block, index, &cache)?,
+                        shape: None,
+                    },
                 };
                 Ok((doc, bytes))
             })

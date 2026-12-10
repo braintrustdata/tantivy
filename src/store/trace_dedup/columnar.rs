@@ -17,7 +17,11 @@
 
 use std::io;
 use std::ops::Range;
+#[cfg(feature = "mmap")]
+use std::sync::Arc;
 
+#[cfg(feature = "mmap")]
+use common::OwnedBytes;
 #[cfg(feature = "mmap")]
 use rustc_hash::FxHashMap;
 
@@ -51,6 +55,20 @@ impl Column {
         let (start, len) = self.values[id as usize];
         &self.arena[start as usize..(start + len) as usize]
     }
+
+    fn push(&mut self, value: &[u8]) -> usize {
+        if let Some(&id) = self.distinct.get(value) {
+            self.rows.push(id);
+            return 1;
+        }
+        let id = self.values.len() as u32;
+        self.values
+            .push((self.arena.len() as u32, value.len() as u32));
+        self.arena.extend_from_slice(value);
+        self.distinct.insert(value.into(), id);
+        self.rows.push(id);
+        value.len() + 2
+    }
 }
 
 #[cfg(feature = "mmap")]
@@ -59,6 +77,14 @@ fn put_cell(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
         write_vint(out, value.len() as u64);
     }
     out.extend_from_slice(value);
+}
+
+/// Cached for one input page. Each length counts the skeleton bytes before the next cell,
+/// including its type code. The whole skeleton is smaller than `SMALL_DOC`.
+#[cfg(feature = "mmap")]
+pub(super) struct MergeShape {
+    skeleton: OwnedBytes,
+    literal_lengths: Vec<u16>,
 }
 
 #[cfg(feature = "mmap")]
@@ -148,25 +174,29 @@ impl PageBuilder {
         for (leaf, &column) in leaves.iter().zip(&self.skeleton_columns[id as usize]) {
             let value = &doc[leaf.start as usize..(leaf.start + leaf.len) as usize];
             let column = &mut self.columns[column as usize];
-            let value_id = match column.distinct.get(value) {
-                Some(&value_id) => {
-                    self.bytes += 1;
-                    value_id
-                }
-                None => {
-                    let value_id = column.values.len() as u32;
-                    column.values.push((column.arena.len() as u32, leaf.len));
-                    column.arena.extend_from_slice(value);
-                    column.distinct.insert(value.into(), value_id);
-                    self.bytes += value.len() + 2;
-                    value_id
-                }
-            };
-            column.rows.push(value_id);
+            self.bytes += column.push(value);
         }
         self.doc_skeletons.push(id);
         self.bytes += 1;
         true
+    }
+
+    pub fn add_from_shape(&mut self, doc: &[u8], shape: &MergeShape) -> io::Result<bool> {
+        let Some(&id) = self.skeleton_ids.get(shape.skeleton.as_slice()) else {
+            return Ok(false);
+        };
+        let mut pos = 0;
+        let columns = &self.skeleton_columns[id as usize];
+        debug_assert_eq!(columns.len(), shape.literal_lengths.len());
+        for (&column, &len) in columns.iter().zip(&shape.literal_lengths) {
+            let column = &mut self.columns[column as usize];
+            pos += usize::from(len);
+            let cell = take_cell(doc, &mut pos, column.kind)?;
+            self.bytes += column.push(cell);
+        }
+        self.doc_skeletons.push(id);
+        self.bytes += 1;
+        Ok(true)
     }
 
     /// Serializes the page and resets the builder.
@@ -285,6 +315,8 @@ pub(super) struct PageCursor {
     dictionary_offsets: Vec<Vec<usize>>,
     skeleton_columns: Vec<usize>,
     skeletons: Vec<Skeleton>,
+    #[cfg(feature = "mmap")]
+    merge_shapes: Vec<Option<Arc<MergeShape>>>,
     doc_skeletons: Vec<usize>,
 }
 
@@ -316,6 +348,8 @@ impl PageCursor {
         }
         self.skeleton_columns.clear();
         self.skeletons.clear();
+        #[cfg(feature = "mmap")]
+        self.merge_shapes.clear();
         for _ in 0..skeletons {
             let len = read_size(page, &mut pos)?;
             if len >= SMALL_DOC {
@@ -422,8 +456,48 @@ impl PageCursor {
         Ok(())
     }
 
+    #[cfg(feature = "mmap")]
+    pub(super) fn emit_merge_row(
+        &mut self,
+        page: &OwnedBytes,
+        out: &mut Vec<u8>,
+    ) -> io::Result<Arc<MergeShape>> {
+        let &id = self.doc_skeletons.get(self.next_row).ok_or_else(bad_page)?;
+        if self.merge_shapes.is_empty() {
+            self.merge_shapes.resize(self.skeletons.len(), None);
+        }
+        if let Some(shape) = self.merge_shapes[id].clone() {
+            self.emit_row(page, out, Some(&shape.literal_lengths), &mut |_| {})?;
+            return Ok(shape);
+        }
+        let skeleton = &self.skeletons[id];
+        let mut literal_lengths = Vec::with_capacity(skeleton.columns);
+        let mut start = 0;
+        let skeleton = page.slice(skeleton.start..skeleton.start + skeleton.len);
+        self.emit_row(page, out, None, &mut |end| {
+            literal_lengths.push((end - start) as u16);
+            start = end;
+        })?;
+        let shape = Arc::new(MergeShape {
+            skeleton,
+            literal_lengths,
+        });
+        self.merge_shapes[id] = Some(shape.clone());
+        Ok(shape)
+    }
+
     /// Appends the next document of `page`, which must be the page last passed to `load`.
     pub fn emit_next(&mut self, page: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.emit_row(page, out, None, &mut |_| {})
+    }
+
+    fn emit_row(
+        &mut self,
+        page: &[u8],
+        out: &mut Vec<u8>,
+        literal_lengths: Option<&[u16]>,
+        on_leaf: &mut impl FnMut(usize),
+    ) -> io::Result<()> {
         let &id = self.doc_skeletons.get(self.next_row).ok_or_else(bad_page)?;
         let skeleton = &self.skeletons[id];
         let ids =
@@ -440,13 +514,28 @@ impl PageCursor {
             output_start: out.len(),
         };
         let mut pos = 0;
-        let fields = copy_vint(skeleton, &mut pos, out)?;
-        for _ in 0..fields {
-            out.extend_from_slice(take_slice(skeleton, &mut pos, 4)?);
-            row.value(skeleton, &mut pos, 0, out)?;
+        if let Some(lengths) = literal_lengths {
+            for &len in lengths {
+                let end = pos + usize::from(len);
+                out.extend_from_slice(&skeleton[pos..end]);
+                row.leaf(skeleton[end - 1], out)?;
+                if out.len() - row.output_start >= SMALL_DOC {
+                    return Err(bad_page());
+                }
+                pos = end;
+            }
+            out.extend_from_slice(&skeleton[pos..]);
+        } else {
+            let fields = copy_vint(skeleton, &mut pos, out)?;
+            for _ in 0..fields {
+                out.extend_from_slice(take_slice(skeleton, &mut pos, 4)?);
+                row.value(skeleton, &mut pos, 0, out, on_leaf)?;
+            }
+            if pos != skeleton.len() {
+                return Err(bad_page());
+            }
         }
-        if pos != skeleton.len() || !row.ids.is_empty() || out.len() - row.output_start >= SMALL_DOC
-        {
+        if !row.ids.is_empty() || out.len() - row.output_start >= SMALL_DOC {
             return Err(bad_page());
         }
         self.next_row += 1;
@@ -561,6 +650,7 @@ impl Row<'_> {
         pos: &mut usize,
         depth: usize,
         out: &mut Vec<u8>,
+        on_leaf: &mut impl FnMut(usize),
     ) -> io::Result<()> {
         if out.len() - self.output_start >= SMALL_DOC {
             return Err(bad_page());
@@ -584,11 +674,14 @@ impl Row<'_> {
                             .map_err(|_| bad_page())?;
                         out.extend_from_slice(take_slice(skeleton, pos, len)?);
                     } else {
-                        self.value(skeleton, pos, depth + 1, out)?;
+                        self.value(skeleton, pos, depth + 1, out, on_leaf)?;
                     }
                 }
             }
-            _ => self.leaf(code, out)?,
+            _ => {
+                self.leaf(code, out)?;
+                on_leaf(*pos);
+            }
         }
         Ok(())
     }
