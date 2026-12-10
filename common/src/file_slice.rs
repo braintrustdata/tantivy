@@ -1,5 +1,7 @@
 use std::fs::File;
+use std::future::Future;
 use std::ops::{Deref, Range, RangeBounds};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::{fmt, io};
 
@@ -7,6 +9,9 @@ use async_trait::async_trait;
 use ownedbytes::{OwnedBytes, StableDeref};
 
 use crate::{ByteCount, ChunkedBytes, HasLen};
+
+/// The future returned by a file handle that supports async chunk reads.
+pub type ChunkReadFuture<'a> = Pin<Box<dyn Future<Output = io::Result<ChunkedBytes>> + Send + 'a>>;
 
 /// Objects that represents files sections in tantivy.
 ///
@@ -46,12 +51,11 @@ pub trait FileHandle: 'static + Send + Sync + HasLen + fmt::Debug {
         self.read_bytes(range).map(ChunkedBytes::from)
     }
 
-    /// Reads chunks asynchronously. The default wraps [`Self::read_bytes_async`] and may copy.
+    /// Starts an async chunk read, or returns `None` if the handle does not support it.
+    /// `FileSlice` falls back to [`Self::read_bytes_async`] only on `None`.
     #[doc(hidden)]
-    async fn read_chunks_async(&self, byte_range: Range<usize>) -> io::Result<ChunkedBytes> {
-        self.read_bytes_async(byte_range)
-            .await
-            .map(ChunkedBytes::from)
+    fn try_read_chunks_async(&self, _byte_range: Range<usize>) -> Option<ChunkReadFuture<'_>> {
+        None
     }
 }
 
@@ -285,7 +289,7 @@ impl FileSlice {
 
     #[doc(hidden)]
     pub async fn read_chunks_async(&self) -> io::Result<ChunkedBytes> {
-        self.data.read_chunks_async(self.range.clone()).await
+        self.read_chunks_absolute_async(self.range.clone()).await
     }
 
     /// Reads a range relative to this `FileSlice` as chunks.
@@ -298,9 +302,19 @@ impl FileSlice {
         &self,
         byte_range: Range<usize>,
     ) -> io::Result<ChunkedBytes> {
-        self.data
-            .read_chunks_async(self.absolute_range(byte_range))
+        self.read_chunks_absolute_async(self.absolute_range(byte_range))
             .await
+    }
+
+    async fn read_chunks_absolute_async(&self, range: Range<usize>) -> io::Result<ChunkedBytes> {
+        match self.data.try_read_chunks_async(range.clone()) {
+            Some(read) => read.await,
+            None => self
+                .data
+                .read_bytes_async(range)
+                .await
+                .map(ChunkedBytes::from),
+        }
     }
 
     fn absolute_range(&self, range: Range<usize>) -> Range<usize> {
@@ -384,8 +398,9 @@ impl FileHandle for FileSlice {
         self.read_chunks_slice(range)
     }
 
-    async fn read_chunks_async(&self, byte_range: Range<usize>) -> io::Result<ChunkedBytes> {
-        self.read_chunks_slice_async(byte_range).await
+    fn try_read_chunks_async(&self, byte_range: Range<usize>) -> Option<ChunkReadFuture<'_>> {
+        self.data
+            .try_read_chunks_async(self.absolute_range(byte_range))
     }
 }
 
@@ -417,9 +432,9 @@ mod tests {
     use std::ops::Bound;
     use std::sync::Arc;
 
-    use super::{FileHandle, FileSlice};
+    use super::{ChunkReadFuture, FileHandle, FileSlice};
     use crate::file_slice::combine_ranges;
-    use crate::HasLen;
+    use crate::{ChunkedBytes, HasLen, OwnedBytes};
 
     #[test]
     fn test_file_slice() -> io::Result<()> {
@@ -537,6 +552,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A FileSlice used as a FileHandle must preserve chunk boundaries and relative offsets.
+    #[test]
+    fn test_async_chunk_read_through_file_slice_handle() {
+        #[derive(Debug)]
+        struct ChunkHandle(ChunkedBytes);
+
+        impl HasLen for ChunkHandle {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+        }
+
+        impl FileHandle for ChunkHandle {
+            fn read_bytes(&self, range: std::ops::Range<usize>) -> io::Result<OwnedBytes> {
+                Ok(self.0.slice(range).into_contiguous())
+            }
+
+            fn try_read_chunks_async(
+                &self,
+                range: std::ops::Range<usize>,
+            ) -> Option<ChunkReadFuture<'_>> {
+                Some(Box::pin(async move { Ok(self.0.slice(range)) }))
+            }
+        }
+
+        let inner = FileSlice::new(Arc::new(ChunkHandle(ChunkedBytes::new(vec![
+            OwnedBytes::new(b"abcd".as_slice()),
+            OwnedBytes::new(b"efgh".as_slice()),
+        ]))))
+        .slice(1..7);
+        let outer = FileSlice::new(Arc::new(inner)).slice(1..5);
+        let chunks = ready(outer.read_chunks_slice_async(1..3)).unwrap();
+        let mut chunks = chunks.chunks();
+        assert_eq!(chunks.next().unwrap().as_slice(), b"d");
+        assert_eq!(chunks.next().unwrap().as_slice(), b"e");
+        assert!(chunks.next().is_none());
     }
 
     #[test]
