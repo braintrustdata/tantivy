@@ -25,6 +25,7 @@ use crate::postings::{
     FieldSerializer, Postings, SegmentPostings, SerializedFieldData, TempFieldWrite,
 };
 use crate::schema::{value_type_to_column_type, Field, FieldType, Schema};
+use crate::segment_attributes::{SegmentAttributes, SegmentAttributesHook};
 use crate::store::StoreWriter;
 use crate::termdict::{TermMerger, TermOrdinal};
 use crate::{
@@ -74,6 +75,8 @@ enum MergeWriteTask {
     FastFields {
         fast_field_write: WritePtr,
         doc_id_mapping: SegmentDocIdMapping,
+        attributes_hook: Option<Arc<dyn SegmentAttributesHook>>,
+        attributes: SegmentAttributes,
     },
 }
 
@@ -371,6 +374,7 @@ impl IndexMerger {
         &self,
         fast_field_wrt: &mut WritePtr,
         doc_id_mapping: SegmentDocIdMapping,
+        keep_column: &dyn Fn(&str) -> bool,
     ) -> crate::Result<()> {
         debug_time!("write-fast-fields");
         let fast_fields_span = tracing::debug_span!(
@@ -388,10 +392,11 @@ impl IndexMerger {
             .map(|reader| reader.fast_fields().columnar())
             .collect();
         let merge_row_order = convert_to_merge_order(&columnars[..], doc_id_mapping);
-        columnar::merge_columnar(
+        columnar::merge_columnar_filtered(
             &columnars[..],
             &required_columns,
             merge_row_order,
+            keep_column,
             fast_field_wrt,
         )?;
         Ok(())
@@ -1002,9 +1007,15 @@ impl IndexMerger {
             MergeWriteTask::FastFields {
                 mut fast_field_write,
                 doc_id_mapping,
+                attributes_hook,
+                attributes,
             } => {
                 debug!("write-fastfields");
-                self.write_fast_fields(&mut fast_field_write, doc_id_mapping)?;
+                self.write_fast_fields(&mut fast_field_write, doc_id_mapping, &|column_name| {
+                    attributes_hook
+                        .as_ref()
+                        .is_none_or(|hook| hook.keep_column(column_name, &attributes))
+                })?;
                 tracing::debug_span!("close_fast_fields_writer")
                     .in_scope(|| fast_field_write.terminate())?;
                 Ok(MergeWriteTaskOutput::FastFields)
@@ -1016,12 +1027,24 @@ impl IndexMerger {
     /// to the `SegmentSerializer`.
     ///
     /// # Returns
-    /// The number of documents in the resulting segment.
+    /// The number of documents in the resulting segment and its attributes.
     pub fn write(
         &self,
         mut serializer: SegmentSerializer,
         merge_thread_pool: Option<&ThreadPool>,
-    ) -> crate::Result<u32> {
+    ) -> crate::Result<(u32, SegmentAttributes)> {
+        let attributes_hook = serializer.segment().index().segment_attributes_hook();
+        let attributes = attributes_hook
+            .as_ref()
+            .map(|hook| {
+                let inputs: Vec<&SegmentAttributes> = self
+                    .segments
+                    .iter()
+                    .map(|segment| segment.meta().attributes())
+                    .collect();
+                hook.on_merge(&inputs)
+            })
+            .unwrap_or_default();
         let input_space_usage = MergeInputSpaceUsage::from_readers(&self.readers)?;
         let doc_id_mapping = if let Some(sort_by_field) = self.index_settings.sort_by_field.as_ref()
         {
@@ -1096,6 +1119,8 @@ impl IndexMerger {
         write_tasks.push(MergeWriteTask::FastFields {
             fast_field_write,
             doc_id_mapping: doc_id_mapping.clone(),
+            attributes_hook,
+            attributes: attributes.clone(),
         });
         let write_results = if self.postings_parallelism() <= 1 || write_tasks.len() <= 1 {
             write_tasks
@@ -1161,7 +1186,7 @@ impl IndexMerger {
             }
             Ok(())
         })?;
-        Ok(self.max_doc)
+        Ok((self.max_doc, attributes))
     }
 }
 

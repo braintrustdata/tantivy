@@ -6,6 +6,7 @@ use crate::directory::error::{OpenReadError, OpenWriteError};
 use crate::directory::{Directory, FileSlice, WritePtr};
 use crate::index::{Index, SegmentId, SegmentMeta};
 use crate::schema::Schema;
+use crate::segment_attributes::SegmentAttributes;
 use crate::Opstamp;
 
 /// A segment is a piece of the index.
@@ -68,6 +69,15 @@ impl Segment {
         Segment {
             index: self.index,
             meta: self.meta.with_docstore_dictionary_path(dictionary_path),
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_attributes(self, attributes: SegmentAttributes) -> Segment {
+        Segment {
+            index: self.index,
+            meta: self.meta.with_attributes(attributes),
         }
     }
 

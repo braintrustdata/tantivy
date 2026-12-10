@@ -19,6 +19,7 @@ use crate::postings::{
 };
 use crate::schema::document::{Document, ReferenceValue, Value};
 use crate::schema::{FieldEntry, FieldType, Schema, Term, DATE_TIME_PRECISION_INDEXED};
+use crate::segment_attributes::SegmentAttributes;
 use crate::store::{StoreReader, StoreWriter};
 use crate::tokenizer::{FacetTokenizer, PreTokenizedStream, TextAnalyzer, Tokenizer};
 use crate::{DocId, Opstamp, SegmentComponent, TantivyError};
@@ -146,7 +147,7 @@ impl SegmentWriter {
     ///
     /// Finalize consumes the `SegmentWriter`, so that it cannot
     /// be used afterwards.
-    pub fn finalize(mut self) -> crate::Result<Vec<u64>> {
+    pub fn finalize(mut self) -> crate::Result<(Vec<u64>, SegmentAttributes)> {
         self.fieldnorms_writer.fill_up_to_max_doc(self.max_doc);
         let mapping: Option<DocIdMapping> = self
             .segment_serializer
@@ -157,7 +158,7 @@ impl SegmentWriter {
             .clone()
             .map(|sort_by_field| get_doc_id_mapping_from_field(sort_by_field, &self))
             .transpose()?;
-        remap_and_write(
+        let attributes = remap_and_write(
             self.schema,
             &self.per_field_postings_writers,
             self.ctx,
@@ -170,7 +171,7 @@ impl SegmentWriter {
             self.max_doc,
         )?;
         let doc_opstamps = remap_doc_opstamps(self.doc_opstamps, mapping.as_ref());
-        Ok(doc_opstamps)
+        Ok((doc_opstamps, attributes))
     }
 
     /// Returns an estimation of the current memory usage of the segment writer.
@@ -466,7 +467,7 @@ fn remap_and_write(
     mut serializer: SegmentSerializer,
     doc_id_map: Option<&DocIdMapping>,
     max_doc: DocId,
-) -> crate::Result<()> {
+) -> crate::Result<SegmentAttributes> {
     debug!("remap-and-write");
     if let Some(fieldnorms_serializer) = serializer.extract_fieldnorms_serializer() {
         fieldnorms_writer.serialize(fieldnorms_serializer, doc_id_map)?;
@@ -484,7 +485,12 @@ fn remap_and_write(
         serializer.get_postings_serializer(),
     )?;
     debug!("fastfield-serialize");
-    fast_field_writers.serialize(serializer.get_fast_field_write(), doc_id_map)?;
+    let hook = serializer.segment().index().segment_attributes_hook();
+    let attributes = fast_field_writers.serialize_with_attributes(
+        serializer.get_fast_field_write(),
+        doc_id_map,
+        hook.as_deref(),
+    )?;
 
     for provider in artifact_providers {
         let Some(writer) = artifact_writers.get_mut(provider.id()) else {
@@ -541,7 +547,7 @@ fn remap_and_write(
     debug!("serializer-close");
     serializer.close()?;
 
-    Ok(())
+    Ok(attributes)
 }
 
 #[cfg(test)]

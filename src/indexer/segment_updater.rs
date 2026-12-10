@@ -144,7 +144,7 @@ fn merge(
     let segment_serializer = tracing::info_span!("open_segment_serializer")
         .in_scope(|| SegmentSerializer::for_segment(merged_segment.clone(), true))?;
 
-    let num_docs = tracing::info_span!("write_merged_segment")
+    let (num_docs, attributes) = tracing::info_span!("write_merged_segment")
         .in_scope(|| merger.write(segment_serializer, Some(merge_thread_pool)))?;
 
     let merged_segment_id = merged_segment.id();
@@ -156,7 +156,8 @@ fn merge(
         .map(str::to_string);
     let segment_meta = index
         .new_segment_meta(merged_segment_id, num_docs)
-        .with_docstore_dictionary_path(dictionary_path);
+        .with_docstore_dictionary_path(dictionary_path)
+        .with_attributes(attributes);
     Ok(Some(SegmentEntry::new(segment_meta, delete_cursor, None)))
 }
 
@@ -258,7 +259,7 @@ pub fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
         filter_doc_ids,
     )?;
     let segment_serializer = SegmentSerializer::for_segment(merged_segment, true)?;
-    let num_docs = merger.write(segment_serializer, None)?;
+    let (num_docs, attributes) = merger.write(segment_serializer, None)?;
 
     let dictionary_path = target_settings
         .docstore_compression
@@ -266,7 +267,8 @@ pub fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
         .map(str::to_string);
     let segment_meta = merged_index
         .new_segment_meta(merged_segment_id, num_docs)
-        .with_docstore_dictionary_path(dictionary_path);
+        .with_docstore_dictionary_path(dictionary_path)
+        .with_attributes(attributes);
 
     let stats = format!(
         "Segments Merge: [{}]",

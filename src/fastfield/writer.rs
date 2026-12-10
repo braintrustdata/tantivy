@@ -7,6 +7,7 @@ use tokenizer_api::Token;
 use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::schema::document::{Document, ReferenceValue, ReferenceValueLeaf, Value};
 use crate::schema::{value_type_to_column_type, Field, FieldType, Schema, Type};
+use crate::segment_attributes::{SegmentAttributes, SegmentAttributesHook};
 use crate::tokenizer::{TextAnalyzer, TokenizerManager};
 use crate::{DateTimePrecision, DocId, TantivyError};
 
@@ -235,16 +236,35 @@ impl FastFieldsWriter {
     /// Serializes all of the `FastFieldWriter`s by pushing them in
     /// order to the fast field serializer.
     pub fn serialize(
-        mut self,
+        self,
         wrt: &mut dyn io::Write,
         doc_id_map_opt: Option<&DocIdMapping>,
     ) -> io::Result<()> {
+        self.serialize_with_attributes(wrt, doc_id_map_opt, None)
+            .map(|_| ())
+    }
+
+    /// Serializes the fast fields. With a hook, computes the segment's attributes from the
+    /// columns and writes only the columns the hook keeps.
+    pub(crate) fn serialize_with_attributes(
+        mut self,
+        wrt: &mut dyn io::Write,
+        doc_id_map_opt: Option<&DocIdMapping>,
+        hook: Option<&dyn SegmentAttributesHook>,
+    ) -> io::Result<SegmentAttributes> {
         let num_docs = self.num_docs;
         let old_to_new_row_ids =
             doc_id_map_opt.map(|doc_id_mapping| doc_id_mapping.old_to_new_ids());
-        self.columnar_writer
-            .serialize(num_docs, old_to_new_row_ids, wrt)?;
-        Ok(())
+        let attributes = hook
+            .map(|hook| hook.on_flush(&self.columnar_writer))
+            .unwrap_or_default();
+        self.columnar_writer.serialize_filtered(
+            num_docs,
+            old_to_new_row_ids,
+            &|column_name| hook.is_none_or(|hook| hook.keep_column(column_name, &attributes)),
+            wrt,
+        )?;
+        Ok(attributes)
     }
 }
 

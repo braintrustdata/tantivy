@@ -83,10 +83,28 @@ pub fn merge_columnar(
     merge_row_order: MergeRowOrder,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
+    merge_columnar_filtered(
+        columnar_readers,
+        required_columns,
+        merge_row_order,
+        &|_| true,
+        output,
+    )
+}
+
+/// Like `merge_columnar`, but writes only the columns whose name `keep_column` accepts.
+pub fn merge_columnar_filtered(
+    columnar_readers: &[&ColumnarReader],
+    required_columns: &[(String, ColumnType)],
+    merge_row_order: MergeRowOrder,
+    keep_column: &dyn Fn(&str) -> bool,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
     merge_columnar_with_context(
         columnar_readers,
         required_columns,
         merge_row_order,
+        keep_column,
         &mut SparseMergeContext::default(),
         output,
     )
@@ -96,6 +114,7 @@ fn merge_columnar_with_context(
     columnar_readers: &[&ColumnarReader],
     required_columns: &[(String, ColumnType)],
     merge_row_order: MergeRowOrder,
+    keep_column: &dyn Fn(&str) -> bool,
     sparse_context: &mut SparseMergeContext,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
@@ -109,6 +128,9 @@ fn merge_columnar_with_context(
         group_columns_for_merge(columnar_readers, required_columns, &merge_row_order)?;
     for res in columns_to_merge {
         let ((column_name, _column_type_category), grouped_columns) = res;
+        if !keep_column(&column_name) {
+            continue;
+        }
         let grouped_columns = grouped_columns.open(&merge_row_order)?;
         if grouped_columns.is_empty() {
             continue;

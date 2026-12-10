@@ -201,6 +201,7 @@ pub mod postings;
 /// Module containing the different query implementations.
 pub mod query;
 pub mod schema;
+pub mod segment_attributes;
 pub mod space_usage;
 pub mod store;
 pub mod termdict;

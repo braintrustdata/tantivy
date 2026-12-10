@@ -224,6 +224,7 @@ mod sparse_tests {
             readers,
             &required,
             ShuffleMergeOrder::for_test(sizes, addresses.clone()).into(),
+            &|_| true,
             &mut SparseMergeContext {
                 disabled: true,
                 ..Default::default()
@@ -237,6 +238,7 @@ mod sparse_tests {
             readers,
             &required,
             ShuffleMergeOrder::for_test(sizes, addresses).into(),
+            &|_| true,
             &mut context,
             &mut actual,
         )
@@ -605,6 +607,7 @@ pub fn merge_columnar_for_fuzzing(
         columnar_readers,
         required_columns,
         merge_row_order,
+        &|_| true,
         &mut SparseMergeContext {
             disabled: true,
             ..Default::default()

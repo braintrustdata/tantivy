@@ -332,6 +332,23 @@ impl ColumnarWriter {
         old_to_new_row_ids: Option<&[RowId]>,
         wrt: &mut dyn io::Write,
     ) -> io::Result<()> {
+        self.serialize_filtered(num_docs, old_to_new_row_ids, &|_| true, wrt)
+    }
+
+    /// Returns the smallest value recorded in the str column `column_name`, if the column exists.
+    pub fn min_str_value(&self, column_name: &str) -> Option<&[u8]> {
+        let column: StrOrBytesColumnWriter = self.str_field_hash_map.get(column_name.as_bytes())?;
+        self.dictionaries[column.dictionary_id as usize].min_term(&self.arena)
+    }
+
+    /// Like `serialize`, but writes only the columns whose name `keep_column` accepts.
+    pub fn serialize_filtered(
+        &mut self,
+        num_docs: RowId,
+        old_to_new_row_ids: Option<&[RowId]>,
+        keep_column: &dyn Fn(&str) -> bool,
+        wrt: &mut dyn io::Write,
+    ) -> io::Result<()> {
         let mut serializer = ColumnarSerializer::new(wrt);
         let mut columns: Vec<(&[u8], ColumnType, Addr)> = self
             .numerical_field_hash_map
@@ -368,6 +385,9 @@ impl ColumnarWriter {
                 .iter()
                 .map(|(column_name, addr)| (column_name, ColumnType::DateTime, addr)),
         );
+        columns.retain(|(column_name, _, _)| {
+            std::str::from_utf8(column_name).map_or(true, keep_column)
+        });
         columns.sort_unstable_by_key(|(column_name, col_type, _)| (*column_name, *col_type));
 
         let (arena, buffers, dictionaries) = (&self.arena, &mut self.buffers, &self.dictionaries);
