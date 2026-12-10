@@ -20,9 +20,6 @@ use rustc_hash::FxHashMap;
 use super::spill::MappedLog;
 use super::{gear_table, hash64, MIN_MATCH, MIN_PAGE_USE, PAGE_SIZE};
 
-/// Upper bound on pages referenced from earlier documents.
-const MAX_FOREIGN_PAGES: usize = 32;
-
 /// Bytes hashed to decide whether a position is an anchor, and fingerprinted to look it up.
 const WINDOW: usize = 32;
 
@@ -525,17 +522,6 @@ impl ExtentWriter {
             }
         }
 
-        page_use.retain(|_, used| *used >= MIN_PAGE_USE);
-        if page_use.len() > MAX_FOREIGN_PAGES {
-            let mut ranked: Vec<_> = page_use.iter().map(|(&page, &used)| (page, used)).collect();
-            ranked.select_nth_unstable_by_key(MAX_FOREIGN_PAGES, |&(page, used)| {
-                (std::cmp::Reverse(used), page)
-            });
-            for &(page, _) in &ranked[MAX_FOREIGN_PAGES..] {
-                page_use.remove(&page);
-            }
-        }
-
         let mut pieces = std::mem::take(&mut self.pieces);
         for item in &items {
             match *item {
@@ -559,7 +545,8 @@ impl ExtentWriter {
                         let (mut at, mut offset, mut left) = (at, offset, take);
                         while left > 0 {
                             let in_page = left.min((page - offset % page) as usize);
-                            if page_use.contains_key(&(offset / page)) {
+                            if page_use.get(&(offset / page)).copied().unwrap_or(0) >= MIN_PAGE_USE
+                            {
                                 self.push(at, offset, in_page);
                             } else {
                                 let bytes = &doc[at..at + in_page];
@@ -635,40 +622,4 @@ fn anchor_budget_keeps_recent_content_findable() {
     let before = writer.log.len();
     writer.add(tail).unwrap();
     assert!(writer.log.len() - before <= MIN_PAGE_USE as u64);
-}
-
-#[cfg(test)]
-#[test]
-fn references_only_the_most_reused_foreign_pages() {
-    use rand::{RngCore, SeedableRng};
-
-    let mut writer = ExtentWriter::new(None);
-    writer.sample_bits = *SAMPLE_BITS.end();
-    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-    let mut page = vec![0; PAGE_SIZE];
-    let mut doc = Vec::new();
-    let foreign_pages = MAX_FOREIGN_PAGES + 8;
-    for index in 0..foreign_pages {
-        rng.fill_bytes(&mut page);
-        let base = *writer.doc_starts.last().unwrap();
-        writer.doc_starts.push(base + PAGE_SIZE as u64);
-        writer.recipes.begin();
-        writer.append(0, &page).unwrap();
-        let reuse = 2 * MIN_PAGE_USE + index;
-        writer.index_anchors(base, &page[..reuse]);
-        doc.extend_from_slice(&page[..reuse]);
-    }
-    writer.add(&doc).unwrap();
-    let mut pages = std::collections::BTreeSet::new();
-    let mut assembled = Vec::new();
-    for &(offset, len) in writer.recipes.of(foreign_pages) {
-        writer.log.copy_to(offset, len as usize, &mut assembled);
-        let last = offset + u64::from(len) - 1;
-        pages.extend(offset as usize / PAGE_SIZE..=last as usize / PAGE_SIZE);
-    }
-    assert_eq!(assembled, doc);
-    assert_eq!(
-        pages.range(..foreign_pages).copied().collect::<Vec<_>>(),
-        (foreign_pages - MAX_FOREIGN_PAGES..foreign_pages).collect::<Vec<_>>()
-    );
 }
