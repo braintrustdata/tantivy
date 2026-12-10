@@ -8,10 +8,10 @@ use common::{BinarySerializable, CountingWriter, OwnedBytes, TerminatingWrite};
 use zstd::bulk::Compressor;
 use zstd::zstd_safe::CParameter;
 
-use super::columnar::PageBuilder;
+use super::columnar::{MergeShape, PageBuilder};
 use super::doc_layout::{append_sort_key, split_doc, Leaf};
 use super::extent::{restored_dictionary, ExtentWriter};
-use super::reader::{ScanCache, TraceDedupReader};
+use super::reader::{MergeDoc, ScanCache, TraceDedupReader};
 use super::spill::{read_exact_at, TempFileScratch};
 use super::{
     write_vint, zigzag, DIRECTORY_BLOCK_DOCS, DIRECTORY_COMPRESSION_LEVEL, FORMAT_VERSION,
@@ -83,7 +83,7 @@ fn renumbered<'a>(
     remap: Option<&'a [Option<DocId>]>,
     cache: &'a ScanCache,
     source: usize,
-) -> impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a {
+) -> impl Iterator<Item = crate::Result<(DocId, MergeDoc)>> + 'a {
     let live_before = alive_bitset.filter(|_| remap.is_none()).map(|bitset| {
         let mut live = 0;
         (0..reader.num_docs())
@@ -247,7 +247,7 @@ impl<'a> Unsorted<'a> {
     /// The documents with their ids, in the order they are laid out.
     fn into_sorted(
         self,
-    ) -> io::Result<impl Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + 'a> {
+    ) -> io::Result<impl Iterator<Item = crate::Result<(DocId, MergeDoc)>> + 'a> {
         let order = layout_order(
             self.docs.len(),
             |doc| self.docs[doc as usize].id,
@@ -270,7 +270,7 @@ impl<'a> Unsorted<'a> {
             } else {
                 stores[doc.store as usize].get_document_bytes(doc.at as DocId)?
             };
-            Ok((doc.id, bytes))
+            Ok((doc.id, MergeDoc { bytes, shape: None }))
         }))
     }
 }
@@ -315,21 +315,26 @@ impl Layout {
         self.columnar_pages.write(&page)
     }
 
-    fn add(&mut self, doc: &[u8]) -> io::Result<()> {
+    fn add(&mut self, doc: &[u8], shape: Option<&MergeShape>) -> io::Result<()> {
         let position = self.num_docs;
         self.num_docs += 1;
         if position % 64 == 0 {
             self.is_columnar.push(0);
         }
         // Small documents without long values go to columnar pages, the rest to the log.
-        let fits = doc.len() < SMALL_DOC
-            && split_doc(doc, &mut self.skeleton, &mut self.leaves).is_some()
-            && self.leaves.len() <= MAX_COLUMNAR_VALUES
-            && self
-                .leaves
-                .iter()
-                .all(|leaf| leaf.len <= MAX_COLUMNAR_VALUE)
-            && self.builder.add(doc, &self.skeleton, &self.leaves);
+        let fits = match shape {
+            Some(shape) if self.builder.add_from_shape(doc, shape)? => true,
+            _ => {
+                doc.len() < SMALL_DOC
+                    && split_doc(doc, &mut self.skeleton, &mut self.leaves).is_some()
+                    && self.leaves.len() <= MAX_COLUMNAR_VALUES
+                    && self
+                        .leaves
+                        .iter()
+                        .all(|leaf| leaf.len <= MAX_COLUMNAR_VALUE)
+                    && self.builder.add(doc, &self.skeleton, &self.leaves)
+            }
+        };
         if !fits {
             return self.extents.add(doc);
         }
@@ -451,8 +456,8 @@ impl TraceDedupWriter {
 
     /// Writes a document that comes next in layout order, which is by sort key and then by
     /// id. Such documents are deduplicated as they arrive and are not buffered.
-    fn add_next(&mut self, id: u32, key: &[u8], doc: &[u8]) -> io::Result<()> {
-        self.check_fits(doc)?;
+    fn add_next(&mut self, id: u32, key: &[u8], doc: &MergeDoc) -> io::Result<()> {
+        self.check_fits(&doc.bytes)?;
         let in_order = self.offsets.len() == 1
             && self
                 .ids
@@ -466,7 +471,7 @@ impl TraceDedupWriter {
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
         self.ids.push(id);
-        self.layout.add(doc)
+        self.layout.add(&doc.bytes, doc.shape.as_deref())
     }
 
     /// Whether the writer has been given no document yet.
@@ -483,8 +488,8 @@ impl TraceDedupWriter {
     ) -> crate::Result<()> {
         let cache = ScanCache::default();
         for doc in renumbered(reader, alive_bitset, self.num_docs(), None, &cache, 0) {
-            let (id, bytes) = doc?;
-            self.add_as(id, &bytes)?;
+            let (id, doc) = doc?;
+            self.add_as(id, &doc.bytes)?;
         }
         Ok(())
     }
@@ -504,7 +509,7 @@ impl TraceDedupWriter {
         let cluster_fields = self.cluster_fields.clone();
         let mut first_id = self.num_docs();
         let cache = ScanCache::default();
-        let mut streams: Vec<Box<dyn Iterator<Item = crate::Result<(DocId, OwnedBytes)>> + '_>> =
+        let mut streams: Vec<Box<dyn Iterator<Item = crate::Result<(DocId, MergeDoc)>> + '_>> =
             Vec::with_capacity(sources.len() + 1);
         let mut unsorted = Unsorted::new(&cluster_fields, self.temp_dir.clone());
         for (source, &(store, alive_bitset)) in sources.iter().enumerate() {
@@ -520,8 +525,8 @@ impl TraceDedupWriter {
                 streams.push(Box::new(documents));
             } else {
                 for doc in documents {
-                    let (id, bytes) = doc?;
-                    unsorted.push(id, &bytes, None)?;
+                    let (id, doc) = doc?;
+                    unsorted.push(id, &doc.bytes, None)?;
                 }
             }
         }
@@ -530,29 +535,29 @@ impl TraceDedupWriter {
         }
         if streams.len() <= 1 {
             for doc in streams.into_iter().flatten() {
-                let (id, bytes) = doc?;
-                self.check_fits(&bytes)?;
+                let (id, doc) = doc?;
+                self.check_fits(&doc.bytes)?;
                 self.ids.push(id);
-                self.layout.add(&bytes)?;
+                self.layout.add(&doc.bytes, doc.shape.as_deref())?;
             }
             return Ok(());
         }
         let mut found = Vec::new();
         // The next document of each source, and those documents by sort key and id.
-        let mut next: Vec<Option<OwnedBytes>> = vec![None; streams.len()];
+        let mut next: Vec<Option<MergeDoc>> = vec![None; streams.len()];
         let mut heap = BinaryHeap::with_capacity(streams.len());
         let mut advance = |source: usize,
                            mut key: Vec<u8>,
-                           next: &mut Vec<Option<OwnedBytes>>,
+                           next: &mut Vec<Option<MergeDoc>>,
                            heap: &mut BinaryHeap<Reverse<(Vec<u8>, DocId, usize)>>|
          -> crate::Result<()> {
             if let Some(doc) = streams[source].next() {
-                let (id, bytes) = doc?;
+                let (id, doc) = doc?;
                 key.clear();
                 if !cluster_fields.is_empty() {
-                    append_sort_key(&bytes, &cluster_fields, &mut found, &mut key);
+                    append_sort_key(&doc.bytes, &cluster_fields, &mut found, &mut key);
                 }
-                next[source] = Some(bytes);
+                next[source] = Some(doc);
                 heap.push(Reverse((key, id, source)));
             }
             Ok(())
@@ -586,7 +591,7 @@ impl TraceDedupWriter {
                 let len = self.offsets[doc + 1] - start;
                 bytes.resize(len as usize, 0);
                 read_exact_at(&mut docs, start, &mut bytes)?;
-                self.layout.add(&bytes)?;
+                self.layout.add(&bytes, None)?;
             }
             self.ids = order.iter().map(|&doc| self.ids[doc as usize]).collect();
         }

@@ -411,8 +411,11 @@ fn merging_stores_matches_writing_their_documents_together() {
     assert!(writer.mem_usage() <= survivors.len() * 8 + 8);
     writer.close().unwrap();
     let file = directory.open_read(Path::new("merged")).unwrap();
-    let (_, written_together) = write(&survivors, cluster_fields(&schema));
-    assert_eq!(file.len(), written_together);
+    let written_together = write_file(&survivors, cluster_fields(&schema));
+    assert_eq!(
+        file.read_bytes().unwrap().as_slice(),
+        written_together.read_bytes().unwrap().as_slice()
+    );
     assert_reads_back(&survivors, &StoreReader::open(file, 10, None).unwrap());
 }
 
@@ -822,4 +825,21 @@ fn layout_rejects_bad_columnar_pages_and_preserves_output() {
         [2]
     );
     assert_eq!(output, [42, 128]);
+}
+
+#[test]
+fn cached_merge_shape_rejects_a_truncated_cell_in_a_later_row() {
+    use crate::schema::document::type_codes::TEXT_CODE;
+
+    // Two rows share a single text field. The second cell claims a byte past the page end.
+    let page = common::OwnedBytes::new(vec![
+        130, 129, 129, 0, 131, 134, 129, 0, 0, 0, 0, TEXT_CODE, 129, 128, 128, 128, 129, b'x', 129,
+    ]);
+    let mut cursor = PageCursor::default();
+    cursor.load(&page).unwrap();
+    let mut doc = Vec::new();
+    cursor.emit_merge_row(&page, &mut doc).unwrap();
+    assert_eq!(doc, [129, 0, 0, 0, 0, TEXT_CODE, 129, b'x']);
+    doc.clear();
+    assert!(cursor.emit_merge_row(&page, &mut doc).is_err());
 }
