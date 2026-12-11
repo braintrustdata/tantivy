@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
 use std::time::Instant;
 
 use rand::rngs::StdRng;
@@ -20,7 +19,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     if stride == 0 || !matches!(mode.as_str(), "commit" | "merge") {
         return Err("expected positive stride and commit or merge".into());
     }
-    let scratch = tempfile::tempdir_in(Path::new(source).parent().unwrap())?;
+    let source = fs::canonicalize(source)?;
+    let parent = source
+        .parent()
+        .ok_or("expected an index below the filesystem root")?;
+    let scratch = tempfile::tempdir_in(parent)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         if entry.file_type()?.is_file() && !entry.file_name().to_string_lossy().starts_with('.') {
