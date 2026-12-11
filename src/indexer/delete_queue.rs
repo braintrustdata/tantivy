@@ -220,6 +220,16 @@ impl DeleteCursor {
         }
     }
 
+    pub(super) fn remaining_block(&mut self) -> Option<&[DeleteOperation]> {
+        self.load_block_if_required()
+            .then(|| &self.block.operations[self.pos..])
+    }
+
+    #[cfg(feature = "quickwit")]
+    pub(super) fn advance_in_block(&mut self, count: usize) {
+        self.pos += count;
+    }
+
     /// Advance to the next delete operation.
     /// Returns true if and only if there is such an operation.
     pub fn advance(&mut self) -> bool {
@@ -234,11 +244,7 @@ impl DeleteCursor {
     /// Get the current delete operation.
     /// Calling `.get` does not advance the cursor.
     pub fn get(&mut self) -> Option<&DeleteOperation> {
-        if self.load_block_if_required() {
-            Some(&self.block.operations[self.pos])
-        } else {
-            None
-        }
+        self.remaining_block()?.first()
     }
 }
 

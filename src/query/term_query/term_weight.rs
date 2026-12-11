@@ -18,6 +18,11 @@ pub struct TermWeight {
 }
 
 impl Weight for TermWeight {
+    #[cfg(feature = "quickwit")]
+    fn exact_term(&self) -> Option<&Term> {
+        Some(&self.term)
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let term_scorer = self.specialized_scorer(reader, boost)?;
         Ok(Box::new(term_scorer))
