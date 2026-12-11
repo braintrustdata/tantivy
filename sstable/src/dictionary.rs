@@ -364,6 +364,72 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         Ok(Some(sstable_reader.value().clone()))
     }
 
+    /// Visits matches for nondecreasing keys, reporting the input position of each match.
+    pub fn visit_sorted<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u8]>,
+        decoder: &mut crate::DeltaDecoder<TSSTable::ValueReader>,
+        mut visit: impl FnMut(usize, &TSSTable::Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let locate = |entry: Option<(usize, &[u8])>| match entry {
+            Some((_, key)) => self.sstable_index.get_block_with_key_result(key),
+            None => Ok(None),
+        };
+        let mut previous = None;
+        let keys = keys.inspect(|&key| {
+            debug_assert!(
+                previous <= Some(key),
+                "visit_sorted requires nondecreasing keys"
+            );
+            previous = Some(key);
+        });
+        let mut keys = keys.enumerate().peekable();
+        let mut wanted = keys.next();
+        let mut candidate = locate(wanted)?;
+        let mut current = Vec::new();
+        while let (Some((idx, key)), Some(block)) = (wanted, candidate) {
+            let next_block = locate(keys.peek().copied())?;
+            let single = next_block.as_ref() != Some(&block);
+            let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
+            if single {
+                if self.decode_up_to_key(key, reader)?.is_some() {
+                    visit(idx, reader.value())?;
+                }
+                wanted = keys.next();
+                candidate = next_block;
+                continue;
+            }
+            current.clear();
+            while wanted.is_some() && reader.advance()? {
+                if reader.common_prefix_len() > current.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid key prefix",
+                    ));
+                }
+                current.truncate(reader.common_prefix_len());
+                current.extend_from_slice(reader.suffix());
+                while let Some((idx, target)) = wanted {
+                    match target.cmp(current.as_slice()) {
+                        Ordering::Greater => break,
+                        Ordering::Equal => visit(idx, reader.value())?,
+                        Ordering::Less => {}
+                    }
+                    wanted = keys.next();
+                }
+            }
+            // A separator can exceed the block's last key. Remaining keys in that gap miss.
+            candidate = locate(wanted)?;
+            while candidate.as_ref().map(|addr| addr.first_ordinal) == Some(block.first_ordinal) {
+                wanted = keys.next();
+                candidate = locate(wanted)?;
+            }
+        }
+        #[cfg(debug_assertions)]
+        keys.for_each(drop);
+        Ok(())
+    }
+
     /// Lookups the value corresponding to the key.
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> io::Result<Option<TSSTable::Value>> {
         if let Some(block_addr) = self.sstable_index.get_block_with_key(key.as_ref()) {
@@ -510,6 +576,57 @@ mod tests {
         assert_ne!(dictionary.sstable_index.locate_with_ord(u64::MAX), 0);
         assert_eq!(dictionary.num_terms(), 0x3ffff);
         (dictionary, table)
+    }
+
+    #[test]
+    fn sorted_lookup_matches_point_lookups_across_blocks() {
+        let (dictionary, handle) = make_test_sstable();
+        handle.restrict(0..handle.bytes.len());
+        let keys: &[&[u8]] = &[
+            b"", b"00000", b"00000", b"00001!", b"197CA", b"20000", b"FFFFF",
+        ];
+        let expected: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, key)| dictionary.get(key).unwrap().map(|value| (idx, value)))
+            .collect();
+        let mut actual = Vec::new();
+        dictionary
+            .visit_sorted(
+                keys.iter().copied(),
+                &mut Default::default(),
+                |idx, value| {
+                    actual.push((idx, *value));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn sorted_lookup_skips_separator_gaps_and_empty_dictionaries() -> std::io::Result<()> {
+        let mut builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new())?;
+        builder.set_block_len(1);
+        builder.insert(b"aaa", &1)?;
+        builder.insert(b"bbb", &2)?;
+        let dictionary =
+            Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(builder.finish()?))?;
+        assert_eq!(dictionary.sstable_index.locate_with_key(b"aaaz"), Some(0));
+        assert_eq!(dictionary.sstable_index.locate_with_key(b"bbb"), Some(1));
+        let keys: &[&[u8]] = &[b"aaa", b"aaaz", b"ab", b"bbb"];
+        let mut decoder = Default::default();
+        let mut hits = Vec::new();
+        dictionary.visit_sorted(keys.iter().copied(), &mut decoder, |idx, value| {
+            hits.push((idx, *value));
+            Ok(())
+        })?;
+        assert_eq!(hits, [(0, 1), (3, 2)]);
+        Dictionary::<MonotonicU64SSTable>::empty().visit_sorted(
+            keys.iter().copied(),
+            &mut decoder,
+            |_, _| panic!("unexpected match in an empty dictionary"),
+        )
     }
 
     #[test]

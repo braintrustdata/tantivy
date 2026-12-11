@@ -100,10 +100,65 @@ fn compute_deleted_bitset(
     doc_opstamps: &DocToOpstampMapping,
     target_opstamp: Opstamp,
 ) -> crate::Result<bool> {
+    #[cfg(feature = "quickwit")]
+    let mut decoder = crate::termdict::TermDecoder::default();
     let mut might_have_changed = false;
-    while let Some(delete_op) = delete_cursor.get() {
+    while let Some(operations) = delete_cursor.remaining_block() {
+        let delete_op = &operations[0];
         if delete_op.opstamp > target_opstamp {
             break;
+        }
+
+        #[cfg(feature = "quickwit")]
+        if let Some(term) = delete_op.target.exact_term() {
+            use crate::{DocSet, TERMINATED};
+            const MAX_DELETE_BATCH: usize = 4096;
+            let field = term.field();
+            let mut terms: smallvec::SmallVec<[_; 4]> =
+                smallvec![(term.serialized_value_bytes(), delete_op.opstamp)];
+            for operation in operations.iter().take(MAX_DELETE_BATCH).skip(1) {
+                let Some(term) = operation.target.exact_term() else {
+                    break;
+                };
+                if operation.opstamp > target_opstamp || term.field() != field {
+                    break;
+                }
+                terms.push((term.serialized_value_bytes(), operation.opstamp));
+            }
+            let count = terms.len();
+            terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            terms.dedup_by(|next, kept| {
+                if next.0 != kept.0 {
+                    return false;
+                }
+                kept.1 = kept.1.max(next.1);
+                true
+            });
+            let inverted = segment_reader.inverted_index(field)?;
+            let mut postings = crate::postings::SegmentPostings::empty();
+            inverted.terms().visit_sorted(
+                terms.iter().map(|(key, _)| *key),
+                &mut decoder,
+                |idx, info| {
+                    inverted.read_postings_from_terminfo_into(
+                        info,
+                        IndexRecordOption::Basic,
+                        &mut postings,
+                    )?;
+                    let mut doc = postings.doc();
+                    while doc != TERMINATED {
+                        if doc_opstamps.is_deleted(doc, terms[idx].1) {
+                            alive_bitset.remove(doc);
+                            might_have_changed = true;
+                        }
+                        doc = postings.advance();
+                    }
+                    Ok(())
+                },
+            )?;
+            drop(terms);
+            delete_cursor.advance_in_block(count);
+            continue;
         }
 
         // A delete operation should only affect
@@ -887,7 +942,7 @@ mod tests {
     use proptest::prop_oneof;
 
     use super::super::operation::UserOperation;
-    use crate::collector::TopDocs;
+    use crate::collector::{Count, TopDocs};
     use crate::directory::error::LockError;
     use crate::error::*;
     use crate::indexer::index_writer::MEMORY_BUDGET_NUM_BYTES_MIN;
@@ -973,11 +1028,7 @@ mod tests {
 
     #[test]
     fn test_ordered_batched_operations() {
-        // * one delete for `doc!(field=>"a")`
-        // * one add for `doc!(field=>"a")`
-        // * one add for `doc!(field=>"b")`
-        // * one delete for `doc!(field=>"b")`
-        // after commit there is one doc with "a" and 0 doc with "b"
+        // Sorting deletes must preserve each opstamp, including repeated deletes of b.
         let mut schema_builder = schema::Schema::builder();
         let text_field = schema_builder.add_text_field("text", TEXT);
         let index = Index::create_in_ram(schema_builder.build());
@@ -990,9 +1041,11 @@ mod tests {
         let a_term = Term::from_field_text(text_field, "a");
         let b_term = Term::from_field_text(text_field, "b");
         let operations = vec![
+            UserOperation::Add(doc!(text_field=>"a")),
+            UserOperation::Delete(b_term.clone()),
+            UserOperation::Add(doc!(text_field=>"b")),
             UserOperation::Delete(a_term),
             UserOperation::Add(doc!(text_field=>"a")),
-            UserOperation::Add(doc!(text_field=>"b")),
             UserOperation::Delete(b_term),
         ];
 
@@ -1008,16 +1061,8 @@ mod tests {
 
         let searcher = reader.searcher();
 
-        let a_docs = searcher
-            .search(&a_query, &TopDocs::with_limit(1))
-            .expect("search for a failed");
-
-        let b_docs = searcher
-            .search(&b_query, &TopDocs::with_limit(1))
-            .expect("search for b failed");
-
-        assert_eq!(a_docs.len(), 1);
-        assert_eq!(b_docs.len(), 0);
+        assert_eq!(searcher.search(&a_query, &Count).unwrap(), 1);
+        assert_eq!(searcher.search(&b_query, &Count).unwrap(), 0);
     }
 
     #[test]
