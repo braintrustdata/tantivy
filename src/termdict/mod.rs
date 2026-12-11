@@ -130,7 +130,9 @@ impl TermDictionary {
 
     #[cfg(feature = "quickwit")]
     pub(crate) fn visit_sorted<'a>(
-        &self, keys: impl Iterator<Item = &'a [u8]>, decoder: &mut TermDecoder,
+        &self,
+        keys: impl Iterator<Item = &'a [u8]>,
+        decoder: &mut TermDecoder,
         visit: impl FnMut(usize, &TermInfo) -> io::Result<()>,
     ) -> io::Result<()> {
         self.0.visit_sorted(keys, decoder, visit)

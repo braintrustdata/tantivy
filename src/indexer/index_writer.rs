@@ -114,7 +114,9 @@ fn compute_deleted_bitset(
             let field = term.field();
             let mut terms = Vec::new();
             for operation in delete_cursor.remaining_block().iter().take(4096) {
-                let Some(term) = operation.target.exact_term() else { break };
+                let Some(term) = operation.target.exact_term() else {
+                    break;
+                };
                 if operation.opstamp > target_opstamp || term.field() != field {
                     break;
                 }
@@ -122,18 +124,23 @@ fn compute_deleted_bitset(
             }
             terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
             let inverted = segment_reader.inverted_index(field)?;
-            inverted.terms().visit_sorted(terms.iter().map(|(key, _)| *key), &mut decoder, |idx, info| {
-                let mut postings = inverted.read_postings_from_terminfo(info, IndexRecordOption::Basic)?;
-                let mut doc = postings.doc();
-                while doc != TERMINATED {
-                    if doc_opstamps.is_deleted(doc, terms[idx].1) {
-                        alive_bitset.remove(doc);
-                        might_have_changed = true;
+            inverted.terms().visit_sorted(
+                terms.iter().map(|(key, _)| *key),
+                &mut decoder,
+                |idx, info| {
+                    let mut postings =
+                        inverted.read_postings_from_terminfo(info, IndexRecordOption::Basic)?;
+                    let mut doc = postings.doc();
+                    while doc != TERMINATED {
+                        if doc_opstamps.is_deleted(doc, terms[idx].1) {
+                            alive_bitset.remove(doc);
+                            might_have_changed = true;
+                        }
+                        doc = postings.advance();
                     }
-                    doc = postings.advance();
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             let count = terms.len();
             delete_cursor.advance_in_block(count);
             continue;

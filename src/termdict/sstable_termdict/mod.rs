@@ -62,13 +62,20 @@ impl ValueReader for TermInfoValueReader {
         let mut postings_start = VInt::deserialize_u64(&mut data)? as usize;
         let mut positions_start = VInt::deserialize_u64(&mut data)? as usize;
         if num_els > (data.len() / 3) as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid term count"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid term count",
+            ));
         }
         self.term_infos.reserve(num_els as usize);
         for _ in 0..num_els {
             let (doc_freq, postings_num_bytes, positions_num_bytes) = match data {
                 [df, post, pos, rest @ ..] if df & post & pos & 0x80 != 0 => {
-                    let triple = (u32::from(df & 0x7f), u64::from(post & 0x7f), u64::from(pos & 0x7f));
+                    let triple = (
+                        u32::from(df & 0x7f),
+                        u64::from(post & 0x7f),
+                        u64::from(pos & 0x7f),
+                    );
                     data = rest;
                     triple
                 }

@@ -374,12 +374,18 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         let mut keys = keys.enumerate().peekable();
         let mut current = Vec::new();
         while let Some(&(start, key)) = keys.peek() {
-            let Some(block) = self.sstable_index.get_block_with_key(key) else {
+            let Some(block) = self.sstable_index.get_block_with_key_result(key)? else {
                 break;
             };
             let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
             current.clear();
             while keys.peek().is_some() && reader.advance()? {
+                if reader.common_prefix_len() > current.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid key prefix",
+                    ));
+                }
                 current.truncate(reader.common_prefix_len());
                 current.extend_from_slice(reader.suffix());
                 while let Some(&(idx, wanted)) = keys.peek() {
@@ -545,6 +551,32 @@ mod tests {
         assert_ne!(dictionary.sstable_index.locate_with_ord(u64::MAX), 0);
         assert_eq!(dictionary.num_terms(), 0x3ffff);
         (dictionary, table)
+    }
+
+    #[test]
+    fn sorted_lookup_matches_point_lookups_across_blocks() {
+        let (dictionary, handle) = make_test_sstable();
+        handle.restrict(0..handle.bytes.len());
+        let keys: &[&[u8]] = &[
+            b"", b"00000", b"00000", b"00001!", b"197CA", b"20000", b"FFFFF",
+        ];
+        let expected: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, key)| dictionary.get(key).unwrap().map(|value| (idx, value)))
+            .collect();
+        let mut actual = Vec::new();
+        dictionary
+            .visit_sorted(
+                keys.iter().copied(),
+                &mut Default::default(),
+                |idx, value| {
+                    actual.push((idx, *value));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]
