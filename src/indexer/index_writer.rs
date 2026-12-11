@@ -111,19 +111,31 @@ fn compute_deleted_bitset(
         #[cfg(feature = "quickwit")]
         if let Some(term) = delete_op.target.exact_term() {
             use crate::{DocSet, TERMINATED};
-            let inverted = segment_reader.inverted_index(term.field())?;
-            if let Some(info) = inverted.terms().get_with_decoder(term.serialized_value_bytes(), &mut decoder)? {
-                let mut postings = inverted.read_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
+            let field = term.field();
+            let mut terms = Vec::new();
+            for operation in delete_cursor.remaining_block().iter().take(4096) {
+                let Some(term) = operation.target.exact_term() else { break };
+                if operation.opstamp > target_opstamp || term.field() != field {
+                    break;
+                }
+                terms.push((term.serialized_value_bytes(), operation.opstamp));
+            }
+            terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let inverted = segment_reader.inverted_index(field)?;
+            inverted.terms().visit_sorted(terms.iter().map(|(key, _)| *key), &mut decoder, |idx, info| {
+                let mut postings = inverted.read_postings_from_terminfo(info, IndexRecordOption::Basic)?;
                 let mut doc = postings.doc();
                 while doc != TERMINATED {
-                    if doc_opstamps.is_deleted(doc, delete_op.opstamp) {
+                    if doc_opstamps.is_deleted(doc, terms[idx].1) {
                         alive_bitset.remove(doc);
                         might_have_changed = true;
                     }
                     doc = postings.advance();
                 }
-            }
-            delete_cursor.advance();
+                Ok(())
+            })?;
+            let count = terms.len();
+            delete_cursor.advance_in_block(count);
             continue;
         }
 

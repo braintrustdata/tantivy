@@ -220,6 +220,16 @@ impl DeleteCursor {
         }
     }
 
+    #[cfg(feature = "quickwit")]
+    pub(super) fn remaining_block(&self) -> &[DeleteOperation] {
+        &self.block.operations[self.pos..]
+    }
+
+    #[cfg(feature = "quickwit")]
+    pub(super) fn advance_in_block(&mut self, count: usize) {
+        self.pos += count;
+    }
+
     /// Advance to the next delete operation.
     /// Returns true if and only if there is such an operation.
     pub fn advance(&mut self) -> bool {

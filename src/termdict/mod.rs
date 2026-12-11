@@ -129,8 +129,11 @@ impl TermDictionary {
     }
 
     #[cfg(feature = "quickwit")]
-    pub(crate) fn get_with_decoder(&self, key: &[u8], decoder: &mut TermDecoder) -> io::Result<Option<TermInfo>> {
-        self.0.get_with_decoder(key, decoder)
+    pub(crate) fn visit_sorted<'a>(
+        &self, keys: impl Iterator<Item = &'a [u8]>, decoder: &mut TermDecoder,
+        visit: impl FnMut(usize, &TermInfo) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.0.visit_sorted(keys, decoder, visit)
     }
 
     /// Returns a range builder, to stream all of the terms

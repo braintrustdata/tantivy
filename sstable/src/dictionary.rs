@@ -364,13 +364,39 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         Ok(Some(sstable_reader.value().clone()))
     }
 
-    /// Looks up a key using scratch space retained from earlier lookups.
-    pub fn get_with_decoder(&self, key: &[u8], decoder: &mut crate::DeltaDecoder<TSSTable::ValueReader>) -> io::Result<Option<TSSTable::Value>> {
-        let Some(block) = self.sstable_index.get_block_with_key(key) else {
-            return Ok(None);
-        };
-        let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
-        Ok(self.decode_up_to_key(key, reader)?.map(|_| reader.value().clone()))
+    /// Visits matches for nondecreasing keys, reporting the input position of each match.
+    pub fn visit_sorted<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u8]>,
+        decoder: &mut crate::DeltaDecoder<TSSTable::ValueReader>,
+        mut visit: impl FnMut(usize, &TSSTable::Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut keys = keys.enumerate().peekable();
+        let mut current = Vec::new();
+        while let Some(&(start, key)) = keys.peek() {
+            let Some(block) = self.sstable_index.get_block_with_key(key) else {
+                break;
+            };
+            let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
+            current.clear();
+            while keys.peek().is_some() && reader.advance()? {
+                current.truncate(reader.common_prefix_len());
+                current.extend_from_slice(reader.suffix());
+                while let Some(&(idx, wanted)) = keys.peek() {
+                    match wanted.cmp(current.as_slice()) {
+                        Ordering::Greater => break,
+                        Ordering::Equal => visit(idx, reader.value())?,
+                        Ordering::Less => {}
+                    }
+                    keys.next();
+                }
+            }
+            // A block's index separator can exceed its last actual key.
+            if keys.peek().is_some_and(|(idx, _)| *idx == start) {
+                keys.next();
+            }
+        }
+        Ok(())
     }
 
     /// Lookups the value corresponding to the key.
