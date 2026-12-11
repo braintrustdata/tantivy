@@ -335,6 +335,22 @@ impl ColumnarWriter {
         self.serialize_filtered(num_docs, old_to_new_row_ids, &|_| true, wrt)
     }
 
+    /// Returns the name of every column recorded so far. A name appears once per column type, so
+    /// a name used with several types appears several times.
+    pub fn column_names(&self) -> impl Iterator<Item = &str> {
+        [
+            &self.numerical_field_hash_map,
+            &self.datetime_field_hash_map,
+            &self.bool_field_hash_map,
+            &self.ip_addr_field_hash_map,
+            &self.bytes_field_hash_map,
+            &self.str_field_hash_map,
+        ]
+        .into_iter()
+        .flat_map(|hash_map| hash_map.iter())
+        .filter_map(|(column_name, _)| std::str::from_utf8(column_name).ok())
+    }
+
     /// Returns the smallest value recorded in the str column `column_name`, if the column exists.
     pub fn min_str_value(&self, column_name: &str) -> Option<&[u8]> {
         let column: StrOrBytesColumnWriter = self.str_field_hash_map.get(column_name.as_bytes())?;

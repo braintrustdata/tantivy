@@ -1042,7 +1042,12 @@ impl IndexMerger {
                     .iter()
                     .map(|segment| segment.meta().attributes())
                     .collect();
-                hook.on_merge(&inputs)
+                let columns: Vec<&ColumnarReader> = self
+                    .readers
+                    .iter()
+                    .map(|reader| reader.fast_fields().columnar())
+                    .collect();
+                hook.on_merge(&inputs, &columns)
             })
             .unwrap_or_default();
         let input_space_usage = MergeInputSpaceUsage::from_readers(&self.readers)?;
