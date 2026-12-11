@@ -64,6 +64,12 @@ pub(crate) fn for_each_pruning_scorer<TScorer: Scorer + ?Sized>(
 ///
 /// See [`Query`](crate::query::Query).
 pub trait Weight: Send + Sync + 'static {
+    /// Returns the exact term when it fully describes the matching documents.
+    #[cfg(feature = "quickwit")]
+    fn exact_term(&self) -> Option<&crate::Term> {
+        None
+    }
+
     /// Returns the scorer for the given segment.
     ///
     /// `boost` is a multiplier to apply to the score.

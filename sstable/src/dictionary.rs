@@ -364,6 +364,15 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         Ok(Some(sstable_reader.value().clone()))
     }
 
+    /// Looks up a key using scratch space retained from earlier lookups.
+    pub fn get_with_decoder(&self, key: &[u8], decoder: &mut crate::DeltaDecoder<TSSTable::ValueReader>) -> io::Result<Option<TSSTable::Value>> {
+        let Some(block) = self.sstable_index.get_block_with_key(key) else {
+            return Ok(None);
+        };
+        let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
+        Ok(self.decode_up_to_key(key, reader)?.map(|_| reader.value().clone()))
+    }
+
     /// Lookups the value corresponding to the key.
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> io::Result<Option<TSSTable::Value>> {
         if let Some(block_addr) = self.sstable_index.get_block_with_key(key.as_ref()) {

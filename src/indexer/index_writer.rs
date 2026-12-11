@@ -100,10 +100,31 @@ fn compute_deleted_bitset(
     doc_opstamps: &DocToOpstampMapping,
     target_opstamp: Opstamp,
 ) -> crate::Result<bool> {
+    #[cfg(feature = "quickwit")]
+    let mut decoder = crate::termdict::TermDecoder::default();
     let mut might_have_changed = false;
     while let Some(delete_op) = delete_cursor.get() {
         if delete_op.opstamp > target_opstamp {
             break;
+        }
+
+        #[cfg(feature = "quickwit")]
+        if let Some(term) = delete_op.target.exact_term() {
+            use crate::{DocSet, TERMINATED};
+            let inverted = segment_reader.inverted_index(term.field())?;
+            if let Some(info) = inverted.terms().get_with_decoder(term.serialized_value_bytes(), &mut decoder)? {
+                let mut postings = inverted.read_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
+                let mut doc = postings.doc();
+                while doc != TERMINATED {
+                    if doc_opstamps.is_deleted(doc, delete_op.opstamp) {
+                        alive_bitset.remove(doc);
+                        might_have_changed = true;
+                    }
+                    doc = postings.advance();
+                }
+            }
+            delete_cursor.advance();
+            continue;
         }
 
         // A delete operation should only affect

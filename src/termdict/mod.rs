@@ -28,6 +28,9 @@ mod sstable_termdict;
 #[cfg(feature = "quickwit")]
 use sstable_termdict as termdict;
 
+#[cfg(feature = "quickwit")]
+pub(crate) type TermDecoder = sstable::DeltaDecoder<termdict::TermInfoValueReader>;
+
 #[cfg(test)]
 mod tests;
 
@@ -123,6 +126,11 @@ impl TermDictionary {
     /// Lookups the value corresponding to the key.
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> io::Result<Option<TermInfo>> {
         self.0.get(key)
+    }
+
+    #[cfg(feature = "quickwit")]
+    pub(crate) fn get_with_decoder(&self, key: &[u8], decoder: &mut TermDecoder) -> io::Result<Option<TermInfo>> {
+        self.0.get_with_decoder(key, decoder)
     }
 
     /// Returns a range builder, to stream all of the terms
