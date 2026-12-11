@@ -66,9 +66,18 @@ impl ValueReader for TermInfoValueReader {
         }
         self.term_infos.reserve(num_els as usize);
         for _ in 0..num_els {
-            let doc_freq = VInt::deserialize_u64(&mut data)? as u32;
-            let postings_num_bytes = VInt::deserialize_u64(&mut data)?;
-            let positions_num_bytes = VInt::deserialize_u64(&mut data)?;
+            let (doc_freq, postings_num_bytes, positions_num_bytes) = match data {
+                [df, post, pos, rest @ ..] if df & post & pos & 0x80 != 0 => {
+                    let triple = (u32::from(df & 0x7f), u64::from(post & 0x7f), u64::from(pos & 0x7f));
+                    data = rest;
+                    triple
+                }
+                _ => (
+                    VInt::deserialize_u64(&mut data)? as u32,
+                    VInt::deserialize_u64(&mut data)?,
+                    VInt::deserialize_u64(&mut data)?,
+                ),
+            };
             let postings_end = postings_start + postings_num_bytes as usize;
             let positions_end = positions_start + positions_num_bytes as usize;
             let term_info = TermInfo {
