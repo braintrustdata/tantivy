@@ -227,6 +227,7 @@ impl DeleteCursor {
 
     #[cfg(feature = "quickwit")]
     pub(super) fn advance_in_block(&mut self, count: usize) {
+        debug_assert!(count <= self.block.operations.len() - self.pos);
         self.pos += count;
     }
 

@@ -371,22 +371,36 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         decoder: &mut crate::DeltaDecoder<TSSTable::ValueReader>,
         mut visit: impl FnMut(usize, &TSSTable::Value) -> io::Result<()>,
     ) -> io::Result<()> {
+        let locate = |entry: Option<(usize, &[u8])>| match entry {
+            Some((_, key)) => self.sstable_index.get_block_with_key_result(key),
+            None => Ok(None),
+        };
+        let mut previous = None;
+        let keys = keys.inspect(|&key| {
+            debug_assert!(
+                previous <= Some(key),
+                "visit_sorted requires nondecreasing keys"
+            );
+            previous = Some(key);
+        });
         let mut keys = keys.enumerate().peekable();
+        let mut wanted = keys.next();
+        let mut candidate = locate(wanted)?;
         let mut current = Vec::new();
-        let mut last_block = None;
-        while let Some(&(_, key)) = keys.peek() {
-            let Some(block) = self.sstable_index.get_block_with_key_result(key)? else {
-                break;
-            };
-            // A separator can exceed the block's last key. Remaining keys in that gap miss.
-            if last_block == Some(block.first_ordinal) {
-                keys.next();
+        while let (Some((idx, key)), Some(block)) = (wanted, candidate) {
+            let next_block = locate(keys.peek().copied())?;
+            let single = next_block.as_ref() != Some(&block);
+            let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
+            if single {
+                if self.decode_up_to_key(key, reader)?.is_some() {
+                    visit(idx, reader.value())?;
+                }
+                wanted = keys.next();
+                candidate = next_block;
                 continue;
             }
-            last_block = Some(block.first_ordinal);
-            let reader = decoder.read(self.sstable_slice.read_bytes_slice(block.byte_range)?);
             current.clear();
-            while keys.peek().is_some() && reader.advance()? {
+            while wanted.is_some() && reader.advance()? {
                 if reader.common_prefix_len() > current.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -395,16 +409,24 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
                 }
                 current.truncate(reader.common_prefix_len());
                 current.extend_from_slice(reader.suffix());
-                while let Some(&(idx, wanted)) = keys.peek() {
-                    match wanted.cmp(current.as_slice()) {
+                while let Some((idx, target)) = wanted {
+                    match target.cmp(current.as_slice()) {
                         Ordering::Greater => break,
                         Ordering::Equal => visit(idx, reader.value())?,
                         Ordering::Less => {}
                     }
-                    keys.next();
+                    wanted = keys.next();
                 }
             }
+            // A separator can exceed the block's last key. Remaining keys in that gap miss.
+            candidate = locate(wanted)?;
+            while candidate.as_ref().map(|addr| addr.first_ordinal) == Some(block.first_ordinal) {
+                wanted = keys.next();
+                candidate = locate(wanted)?;
+            }
         }
+        #[cfg(debug_assertions)]
+        keys.for_each(drop);
         Ok(())
     }
 
@@ -580,6 +602,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn sorted_lookup_skips_separator_gaps_and_empty_dictionaries() -> std::io::Result<()> {
+        let mut builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new())?;
+        builder.set_block_len(1);
+        builder.insert(b"aaa", &1)?;
+        builder.insert(b"bbb", &2)?;
+        let dictionary =
+            Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(builder.finish()?))?;
+        assert_eq!(dictionary.sstable_index.locate_with_key(b"aaaz"), Some(0));
+        assert_eq!(dictionary.sstable_index.locate_with_key(b"bbb"), Some(1));
+        let keys: &[&[u8]] = &[b"aaa", b"aaaz", b"ab", b"bbb"];
+        let mut decoder = Default::default();
+        let mut hits = Vec::new();
+        dictionary.visit_sorted(keys.iter().copied(), &mut decoder, |idx, value| {
+            hits.push((idx, *value));
+            Ok(())
+        })?;
+        assert_eq!(hits, [(0, 1), (3, 2)]);
+        Dictionary::<MonotonicU64SSTable>::empty().visit_sorted(
+            keys.iter().copied(),
+            &mut decoder,
+            |_, _| panic!("unexpected match in an empty dictionary"),
+        )
     }
 
     #[test]

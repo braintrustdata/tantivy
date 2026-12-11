@@ -66,6 +66,7 @@ pub(crate) fn for_each_pruning_scorer<TScorer: Scorer + ?Sized>(
 pub trait Weight: Send + Sync + 'static {
     /// Returns the exact term when it fully describes the matching documents.
     #[cfg(feature = "quickwit")]
+    #[doc(hidden)]
     fn exact_term(&self) -> Option<&crate::Term> {
         None
     }

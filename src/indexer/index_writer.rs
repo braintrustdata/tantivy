@@ -114,7 +114,8 @@ fn compute_deleted_bitset(
             use crate::{DocSet, TERMINATED};
             const MAX_DELETE_BATCH: usize = 4096;
             let field = term.field();
-            let mut terms = vec![(term.serialized_value_bytes(), delete_op.opstamp)];
+            let mut terms: smallvec::SmallVec<[_; 4]> =
+                smallvec![(term.serialized_value_bytes(), delete_op.opstamp)];
             for operation in operations.iter().take(MAX_DELETE_BATCH).skip(1) {
                 let Some(term) = operation.target.exact_term() else {
                     break;
@@ -124,14 +125,26 @@ fn compute_deleted_bitset(
                 }
                 terms.push((term.serialized_value_bytes(), operation.opstamp));
             }
+            let count = terms.len();
             terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            terms.dedup_by(|next, kept| {
+                if next.0 != kept.0 {
+                    return false;
+                }
+                kept.1 = kept.1.max(next.1);
+                true
+            });
             let inverted = segment_reader.inverted_index(field)?;
+            let mut postings = crate::postings::SegmentPostings::empty();
             inverted.terms().visit_sorted(
                 terms.iter().map(|(key, _)| *key),
                 &mut decoder,
                 |idx, info| {
-                    let mut postings =
-                        inverted.read_postings_from_terminfo(info, IndexRecordOption::Basic)?;
+                    inverted.read_postings_from_terminfo_into(
+                        info,
+                        IndexRecordOption::Basic,
+                        &mut postings,
+                    )?;
                     let mut doc = postings.doc();
                     while doc != TERMINATED {
                         if doc_opstamps.is_deleted(doc, terms[idx].1) {
@@ -143,7 +156,7 @@ fn compute_deleted_bitset(
                     Ok(())
                 },
             )?;
-            let count = terms.len();
+            drop(terms);
             delete_cursor.advance_in_block(count);
             continue;
         }
