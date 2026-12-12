@@ -1169,3 +1169,58 @@ fn test_columns_read_from_pages_match_contiguous_columns() {
         }
     }
 }
+
+// Checks that the batched `first_vals` gives the same result as a
+// per-doc `first` lookup on optional, full, and multivalued columns, with sparse and dense
+// index blocks and segments larger than one 65,536-doc block. Doc lists cover the
+// consecutive-range fast path from an unaligned start, shuffled order, and repeated docs, and
+// the calls use any length, so a wrong position mapping in the batched path fails.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn first_vals_matches_first(
+        num_docs in 1u32..140_000,
+        density_percent in prop_oneof![Just(1u64), Just(50), Just(99)],
+        multivalued in any::<bool>(),
+        doc_list in 0usize..3,
+        call_len in 1usize..130,
+        seed in any::<u64>(),
+    ) {
+        let mut state = seed | 1;
+        let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+        let values: Vec<Option<i64>> = (0..num_docs)
+            .map(|_| (next() % 100 < density_percent).then(|| (next() % 1000) as i64))
+            .collect();
+        let num_docs = values.len() as u32;
+        let mut writer = ColumnarWriter::default();
+        for (doc, value) in values.iter().enumerate() {
+            if let Some(value) = value {
+                writer.record_numerical(doc as u32, "col", *value);
+                if multivalued {
+                    writer.record_numerical(doc as u32, "col", *value + 1);
+                }
+            }
+        }
+        let mut buffer = Vec::new();
+        writer.serialize(num_docs, None, &mut buffer).unwrap();
+        let columnar = ColumnarReader::open(buffer).unwrap();
+        let handles = columnar.read_columns("col").unwrap();
+        let column: Column<i64> = match handles.first().map(|handle| handle.open().unwrap()) {
+            Some(DynamicColumn::I64(column)) => column,
+            Some(other) => panic!("unexpected column type {other:?}"),
+            None => return Ok(()),
+        };
+        let docs: Vec<u32> = match doc_list {
+            0 => (next() as u32 % num_docs..num_docs).collect(),
+            1 => { let mut docs: Vec<u32> = (0..num_docs).collect(); for i in (1..docs.len()).rev() { docs.swap(i, (next() % (i as u64 + 1)) as usize); } docs }
+            _ => (0..num_docs).flat_map(|doc| std::iter::repeat_n(doc, (next() % 3) as usize)).collect(),
+        };
+        let expected: Vec<Option<i64>> = docs.iter().map(|&doc| column.first(doc)).collect();
+        // The multivalued arm leaves docs without a value untouched, so start from `None`.
+        let mut actual = vec![None; docs.len()];
+        for (docs, actual) in docs.chunks(call_len).zip(actual.chunks_mut(call_len)) {
+            column.first_vals(docs, actual);
+        }
+        prop_assert_eq!(&actual, &expected);
+    }
+}
